@@ -160,3 +160,58 @@ directly -- 2 candidate encounters were found for patient 1001 via
 the patient_id lookup, but 0 survived the date-range filter. This
 correctly produces readmission_rate_pct = 0.00 for Cardiology, the
 only specialty with any inpatient discharges in this dataset.
+
+
+QUESTION 4: Revenue by Specialty & Month
+
+SQL Query:
+SELECT
+    DATE_FORMAT(e.encounter_date, '%Y-%m') AS encounter_month,
+    s.specialty_name,
+    SUM(b.allowed_amount) AS total_revenue
+FROM billing b
+JOIN encounters e ON b.encounter_id = e.encounter_id
+JOIN providers p ON e.provider_id = p.provider_id
+JOIN specialties s ON p.specialty_id = s.specialty_id
+GROUP BY encounter_month, s.specialty_name
+ORDER BY encounter_month, total_revenue DESC;
+
+Schema Analysis:
+- Tables joined: billing, encounters, providers, specialties
+- Number of joins: 3 (billing -> encounters -> providers -> specialties)
+
+Performance:
+- Execution time: 0.269 ms (actual time=0.269..0.269)
+- Estimated rows scanned: table scan on billing (2 rows -- the whole
+  table, since it's tiny), then single-row index lookups all the way
+  through encounters, providers, and specialties via primary keys.
+
+Bottleneck Identified:
+Two separate issues, one repeated from Question 1, one new:
+
+1. DATE_FORMAT(e.encounter_date, '%Y-%m') again wraps the indexed
+   encounter_date column inside GROUP BY, meaning idx_encounter_date
+   is unusable here for the same reason as Question 1 -- confirmed by
+   its absence anywhere in this plan too. This is a RECURRING pattern
+   across this schema's business questions, not a one-off -- worth
+   fixing structurally (e.g. via a proper dim_date in the star schema,
+   see Part 3) rather than patching query by query.
+
+2. NEW bottleneck not seen in Questions 1-3: "Aggregate using
+   temporary table" / "Table scan on <temporary>". This is caused
+   specifically by ORDER BY total_revenue DESC -- ordering by a
+   computed SUM() that does not match the GROUP BY columns forces
+   MySQL to fully materialize the grouped results into a temporary
+   table before it can sort them, rather than streaming results
+   directly the way Question 1's ORDER BY (which mirrored its own
+   GROUP BY columns exactly) was able to. At production scale, this
+   temporary table would need to hold every specialty+month
+   combination in memory (or spill to disk if large enough) before
+   any sorting can begin -- a materially different, and potentially
+   worse, cost profile than a simple index-assisted sort.
+
+The underlying join chain itself (billing -> encounters -> providers
+-> specialties) is efficient at this scale -- every step after the
+initial billing table scan uses a primary-key index lookup. The real
+bottlenecks here are both about the GROUP BY / ORDER BY design, not
+the joins themselves.
