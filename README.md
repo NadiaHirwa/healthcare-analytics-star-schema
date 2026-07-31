@@ -31,6 +31,10 @@ analytical reporting. This project:
 - `etl_design.txt` — ETL pseudocode/narrative for loading dimensions,
   facts, and bridge tables
 - `reflection.md` — Analysis of trade-offs and performance gains
+- `erd/oltp_erd.png` — ERD of the given normalized OLTP schema, drawn
+  to trace JOIN chains before writing performance-analysis queries
+- `erd/star_schema_erd.png` — ERD of the designed star schema,
+  sketched conceptually (grain + dimensions) before writing DDL
 
 ## Setup
 
