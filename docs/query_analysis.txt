@@ -1,0 +1,49 @@
+QUESTION 1: Monthly Encounters by Specialty
+
+SQL Query:
+SELECT
+    DATE_FORMAT(e.encounter_date, '%Y-%m') AS encounter_month,
+    s.specialty_name,
+    e.encounter_type,
+    COUNT(*) AS total_encounters,
+    COUNT(DISTINCT e.patient_id) AS unique_patients
+FROM encounters e
+JOIN providers p ON e.provider_id = p.provider_id
+JOIN specialties s ON p.specialty_id = s.specialty_id
+GROUP BY encounter_month, s.specialty_name, e.encounter_type
+ORDER BY encounter_month, s.specialty_name, e.encounter_type;
+
+Schema Analysis:
+- Tables joined: encounters, providers, specialties
+- Number of joins: 2 (encounters -> providers -> specialties)
+
+Performance:
+- Execution time: 0.264 ms (measured via EXPLAIN ANALYZE, actual time=0.263..0.264)
+- Estimated rows scanned: 3 (providers scanned via specialty_id index,
+  then 3 matching encounter lookups via provider_id index) -- trivial
+  at this sample size (4 encounters total), but the plan SHAPE is the
+  real signal, not the raw number.
+
+Bottleneck Identified:
+Two compounding issues, confirmed directly in the EXPLAIN ANALYZE plan:
+
+1. DATE_FORMAT(e.encounter_date, '%Y-%m') wraps the indexed column
+   (encounter_date has idx_encounter_date) inside a function call in
+   the GROUP BY. MySQL cannot use the index's sort order to group by a
+   *computed* value -- it must calculate DATE_FORMAT() for every row
+   first, then group the results afterward. Confirmed by the plan:
+   idx_encounter_date is never referenced anywhere in the execution
+   plan, even though it exists on this table.
+
+2. COUNT(DISTINCT e.patient_id) requires MySQL to track which patient
+   IDs it has already counted within each group (via internal sorting
+   or a hash structure) to avoid double-counting repeat visits. This
+   is inherently more expensive than a plain COUNT(*), and the cost
+   grows with the number of repeat-visit patients in the real dataset.
+
+At 4 rows, both costs are invisible (0.264ms total). At production
+scale (millions of encounters), MySQL would be forced to compute
+DATE_FORMAT() over every single row before any index could help
+narrow down "which month" -- turning what should be an index-assisted
+range scan into something closer to a full table scan, compounded by
+the DISTINCT deduplication cost on top.
