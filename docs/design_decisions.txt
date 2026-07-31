@@ -1,0 +1,25 @@
+Decision 1: Fact Table Grain
+
+Chosen grain: One row per encounter (Option A)
+
+Rationale:
+Tested against all 4 business questions:
+- Q1 (Monthly Encounters by Specialty): needs a simple encounter
+  count. Grain at diagnosis/procedure level would overcount
+  encounters with multiple diagnoses/procedures, requiring
+  COUNT(DISTINCT encounter_id) again -- defeating the purpose of
+  pre-aggregating for speed.
+- Q2 (Diagnosis-Procedure Pairs): the only question needing
+  diagnosis x procedure detail. Handled via bridge tables (see
+  Decision 4) rather than forcing the whole fact table to this grain.
+- Q3 (30-Day Readmissions): purely encounter + date based. Diagnosis/
+  procedure detail is irrelevant noise at this grain.
+- Q4 (Revenue by Specialty & Month): billing is 1:1 with encounter_id.
+  A diagnosis- or procedure-level grain would DUPLICATE the billing
+  amount across every diagnosis/procedure row for that encounter --
+  a genuine double-counting bug for revenue, not just a performance
+  concern.
+
+3 of 4 questions are encounter-level; the 1 exception (Q2) is served
+by bridge tables without forcing the fact table's grain down to
+diagnosis or procedure level.
