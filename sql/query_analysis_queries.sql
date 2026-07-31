@@ -40,3 +40,29 @@ JOIN encounter_procedures ep ON e.encounter_id = ep.encounter_id
 JOIN procedures pr ON ep.procedure_id = pr.procedure_id
 GROUP BY d.icd10_code, pr.cpt_code
 ORDER BY encounter_count DESC;
+
+-- Question 3: 30-Day Readmission Rate
+-- Business need: which specialty has the highest 30-day readmission rate?
+-- Definition: inpatient discharge, then patient returns (any encounter)
+-- within 30 days of that discharge.
+--
+-- Self-join required: encounters joined to ITSELF, to compare each
+-- inpatient discharge against that same patient's OTHER encounters.
+
+EXPLAIN ANALYZE
+SELECT
+    s.specialty_name,
+    COUNT(DISTINCT e1.encounter_id) AS total_inpatient_discharges,
+    COUNT(DISTINCT e2.encounter_id) AS readmissions_within_30_days,
+    ROUND(COUNT(DISTINCT e2.encounter_id) / COUNT(DISTINCT e1.encounter_id) * 100, 2) AS readmission_rate_pct
+FROM encounters e1
+JOIN providers p ON e1.provider_id = p.provider_id
+JOIN specialties s ON p.specialty_id = s.specialty_id
+LEFT JOIN encounters e2
+    ON e2.patient_id = e1.patient_id
+    AND e2.encounter_id <> e1.encounter_id
+    AND e2.encounter_date > e1.discharge_date
+    AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY)
+WHERE e1.encounter_type = 'Inpatient'
+GROUP BY s.specialty_name
+ORDER BY readmission_rate_pct DESC;

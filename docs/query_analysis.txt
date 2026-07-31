@@ -104,3 +104,59 @@ report currently undercounts any diagnosis whose encounter lacks a
 matching procedure record. Worth revisiting with a LEFT JOIN if the
 business wants diagnosis activity counted independent of whether a
 procedure was also billed.
+
+
+QUESTION 3: 30-Day Readmission Rate
+
+SQL Query:
+SELECT
+    s.specialty_name,
+    COUNT(DISTINCT e1.encounter_id) AS total_inpatient_discharges,
+    COUNT(DISTINCT e2.encounter_id) AS readmissions_within_30_days,
+    ROUND(COUNT(DISTINCT e2.encounter_id) / COUNT(DISTINCT e1.encounter_id) * 100, 2) AS readmission_rate_pct
+FROM encounters e1
+JOIN providers p ON e1.provider_id = p.provider_id
+JOIN specialties s ON p.specialty_id = s.specialty_id
+LEFT JOIN encounters e2
+    ON e2.patient_id = e1.patient_id
+    AND e2.encounter_id <> e1.encounter_id
+    AND e2.encounter_date > e1.discharge_date
+    AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY)
+WHERE e1.encounter_type = 'Inpatient'
+GROUP BY s.specialty_name
+ORDER BY readmission_rate_pct DESC;
+
+Schema Analysis:
+- Tables joined: encounters (self-joined as e1/e2), providers,
+  specialties
+- Number of joins: 3 (2 regular joins to providers/specialties,
+  1 self-join back to encounters for the readmission check)
+
+Performance:
+- Execution time: 0.191 ms (actual time=0.191..0.191)
+- Estimated rows scanned: full table scan on encounters as e1 (4 rows,
+  filtered down to 1 Inpatient row), then an index lookup on e2 using
+  patient_id (2 candidate rows found, 0 survived the date-range filter)
+
+Bottleneck Identified:
+Self-joins are inherently the most expensive join type at scale,
+because the SAME table must be scanned/indexed twice per row being
+evaluated -- once as "the discharge," once as "the possible
+readmission." Here, patient_id has no dedicated index (only
+encounter_date and claim_date have explicit indexes in this schema),
+so MySQL relied on an implicit lookup via patient_id -- confirmed in
+the plan as "Index lookup on e2 using patient_id," which only works
+efficiently because the table is tiny. At production scale (millions
+of encounters), a self-join filtering by patient_id AND a date range
+would need a proper composite index on (patient_id, encounter_date)
+to avoid degrading toward a full self-cross-reference of the table --
+effectively comparing every discharge against every OTHER encounter
+for that patient, repeated across every patient in the system.
+
+Result note (not a bug): in this sample data, the only inpatient
+discharge (encounter 7002, patient 1001, discharged 2024-06-06) has
+no subsequent encounter within 30 days. The plan confirms this
+directly -- 2 candidate encounters were found for patient 1001 via
+the patient_id lookup, but 0 survived the date-range filter. This
+correctly produces readmission_rate_pct = 0.00 for Cardiology, the
+only specialty with any inpatient discharges in this dataset.
