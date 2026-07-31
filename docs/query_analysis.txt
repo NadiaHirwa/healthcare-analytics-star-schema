@@ -47,3 +47,60 @@ DATE_FORMAT() over every single row before any index could help
 narrow down "which month" -- turning what should be an index-assisted
 range scan into something closer to a full table scan, compounded by
 the DISTINCT deduplication cost on top.
+
+
+QUESTION 2: Top Diagnosis-Procedure Pairs
+
+SQL Query:
+SELECT
+    d.icd10_code,
+    pr.cpt_code,
+    COUNT(DISTINCT e.encounter_id) AS encounter_count
+FROM encounters e
+JOIN encounter_diagnoses ed ON e.encounter_id = ed.encounter_id
+JOIN diagnoses d ON ed.diagnosis_id = d.diagnosis_id
+JOIN encounter_procedures ep ON e.encounter_id = ep.encounter_id
+JOIN procedures pr ON ep.procedure_id = pr.procedure_id
+GROUP BY d.icd10_code, pr.cpt_code
+ORDER BY encounter_count DESC;
+
+Schema Analysis:
+- Tables joined: encounters, encounter_diagnoses, diagnoses,
+  encounter_procedures, procedures
+- Number of joins: 4 (two separate junction tables joined off the
+  same encounters table)
+
+Performance:
+- Execution time: 0.388 ms (actual time=0.387..0.388)
+- Estimated rows scanned: full table scan on diagnoses (3 rows),
+  then index lookups for each subsequent join. 7 rows produced by
+  the join BEFORE grouping down to the final 5 output rows.
+
+Bottleneck Identified:
+Two distinct issues, both confirmed directly in the plan:
+
+1. Row explosion via two junction tables: joining encounter_diagnoses
+   AND encounter_procedures off the same encounters row produces every
+   COMBINATION of that encounter's diagnoses x procedures, not a
+   simple 1:1 pairing. Confirmed exactly by the plan: encounter 7001
+   alone (2 diagnoses x 2 procedures) contributed 4 of the 7
+   pre-aggregation rows. At production scale, an encounter with 10
+   diagnoses and 8 procedures would explode into 80 rows on its own --
+   this compounds across every encounter with multiple diagnoses AND
+   multiple procedures, potentially producing far more intermediate
+   rows than actual encounters exist.
+
+2. COUNT(DISTINCT e.encounter_id) is required specifically to undo
+   the row explosion above -- without it, encounter_count would report
+   inflated join-row counts instead of actual encounter counts. This
+   DISTINCT deduplication adds its own overhead on top of the
+   explosion it's compensating for.
+
+Additional finding (data completeness, not just performance):
+Encounter 7004 has a diagnosis but no recorded procedure. Because
+all four joins are INNER JOINs, this encounter is silently excluded
+from the entire report -- it never reaches GROUP BY. This means the
+report currently undercounts any diagnosis whose encounter lacks a
+matching procedure record. Worth revisiting with a LEFT JOIN if the
+business wants diagnosis activity counted independent of whether a
+procedure was also billed.
