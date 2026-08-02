@@ -65,7 +65,6 @@ small lookup dimensions (dim_diagnosis, dim_procedure) connected via
 bridge tables instead -- see Decision 4.
 
 
-docs/design_decisions.txt — appended:
 
 Decision 3: Pre-Aggregated Metrics
 
@@ -93,3 +92,40 @@ principle -- pay the computational cost ONCE at ETL load time (likely
 an overnight batch job), rather than repeatedly, every time any
 analyst or dashboard runs a report. This is the direct practical
 payoff of denormalization for OLAP workloads (Section 1, Kimball).
+
+
+
+Decision 4: Bridge Tables
+
+Decision: YES, use bridge tables -- bridge_encounter_diagnoses and
+bridge_encounter_procedures -- connecting fact_encounters to
+dim_diagnosis and dim_procedure respectively.
+
+Alternatives considered and rejected:
+- Denormalizing into fixed diagnosis_1/diagnosis_2/etc. columns on
+  the fact table: fragile (assumes a max diagnosis count) and directly
+  contradicts the encounter-grain decision (Decision 1).
+- Dropping diagnosis/procedure detail entirely: not viable, since
+  Question 2 (Top Diagnosis-Procedure Pairs) is a required business
+  question.
+
+Why bridge tables work: they resolve the encounter-to-diagnosis and
+encounter-to-procedure many-to-many relationships WITHOUT forcing the
+fact table's grain down to diagnosis or procedure level -- directly
+avoiding the revenue double-counting problem identified in Decision 1.
+This mirrors the same junction-table pattern already used in the OLTP
+schema (encounter_diagnoses/encounter_procedures), just connected via
+surrogate keys instead of natural keys.
+
+Trade-off: Question 2 remains the one star-schema query still needing
+a real join (through the bridge tables), unlike Q1/Q3/Q4 which become
+near-instant single-table reads thanks to Decision 3's pre-aggregation.
+Accepted as reasonable, since diagnosis_count/procedure_count already
+answer "how many" instantly -- the bridge tables are only needed for
+the less-frequent "which specific combinations" question.
+
+Production note: at true scale, a pre-built diagnosis-procedure pair
+summary table (refreshed on the same ETL schedule as the rest of the
+fact table) could pre-aggregate Question 2 the same way Decision 3
+handled Q1/Q3/Q4. Not built here, since it's beyond this lab's given
+scope, but a legitimate next optimization step worth noting.
