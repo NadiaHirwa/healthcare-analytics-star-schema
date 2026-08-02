@@ -63,3 +63,33 @@ keys. Since fact_encounters is one-row-per-encounter (Decision 1), and
 an encounter can have multiple diagnoses/procedures, these will be
 small lookup dimensions (dim_diagnosis, dim_procedure) connected via
 bridge tables instead -- see Decision 4.
+
+
+docs/design_decisions.txt — appended:
+
+Decision 3: Pre-Aggregated Metrics
+
+diagnosis_count: computed at ETL time from encounter_diagnoses.
+Avoids re-joining that junction table every time diagnosis volume
+per encounter matters.
+
+procedure_count: same reasoning, mirrored for encounter_procedures.
+
+total_allowed: computed at ETL time as SUM(billing.allowed_amount)
+per encounter. Directly eliminates Question 4's entire join-to-billing
+step -- revenue reporting becomes a simple SUM/GROUP BY on an existing
+fact column, no join required.
+
+readmission_flag: computed at ETL time using the same self-join logic
+as Question 3's original query, but run ONCE as a batch calculation
+rather than recalculated on every analyst query. This is the single
+highest-value pre-aggregation, since Question 3's self-join was our
+most expensive query in Part 2 -- turning it into a stored boolean
+converts "readmission rate by specialty" into a trivial AVG()/GROUP BY
+with zero self-joins at query time.
+
+General justification: every one of these metrics follows the same
+principle -- pay the computational cost ONCE at ETL load time (likely
+an overnight batch job), rather than repeatedly, every time any
+analyst or dashboard runs a report. This is the direct practical
+payoff of denormalization for OLAP workloads (Section 1, Kimball).
