@@ -1,0 +1,87 @@
+-- dim_date: generate one row per distinct date actually appearing
+-- in encounters (encounter_date or discharge_date), pre-computing
+-- year/month/quarter/day_of_week so no function calls are needed
+-- at query time (fixes Q1/Q4's DATE_FORMAT bottleneck structurally).
+
+INSERT INTO dim_date (date_key, full_date, year, month, month_name, quarter, day_of_week)
+SELECT DISTINCT
+    CAST(DATE_FORMAT(d, '%Y%m%d') AS UNSIGNED) AS date_key,
+    d AS full_date,
+    YEAR(d) AS year,
+    MONTH(d) AS month,
+    MONTHNAME(d) AS month_name,
+    QUARTER(d) AS quarter,
+    DAYNAME(d) AS day_of_week
+FROM (
+    SELECT DATE(encounter_date) AS d FROM encounters
+    UNION
+    SELECT DATE(discharge_date) AS d FROM encounters WHERE discharge_date IS NOT NULL
+) AS all_dates;
+
+-- dim_patient: pulls from patients, computing age_group,
+-- deliberately excluding first_name/last_name (Decision 2, PII).
+
+INSERT INTO dim_patient (patient_id, mrn, age_group, gender)
+SELECT
+    patient_id,
+    mrn,
+    CASE
+        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 18 THEN 'Under 18'
+        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 30 THEN '18-29'
+        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 50 THEN '30-49'
+        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 65 THEN '50-64'
+        ELSE '65+'
+    END AS age_group,
+    gender
+FROM patients;
+
+
+
+
+-- dim_specialty: direct copy; ETL would add name-standardization
+-- logic here if source data had naming inconsistencies (Decision 2)
+INSERT INTO dim_specialty (specialty_id, specialty_name, specialty_code)
+SELECT specialty_id, specialty_name, specialty_code FROM specialties;
+
+-- dim_department: direct copy
+INSERT INTO dim_department (department_id, department_name, floor, capacity)
+SELECT department_id, department_name, floor, capacity FROM departments;
+
+
+
+
+-- dim_provider: denormalizes specialty_name and department_name
+-- directly onto the provider row (Decision 2) -- requires joining
+-- OLTP providers out to specialties/departments ONCE here, at load
+-- time, so no analyst query ever needs that join again.
+
+INSERT INTO dim_provider (provider_id, provider_name, credential, specialty_name, department_name)
+SELECT
+    p.provider_id,
+    CONCAT(p.first_name, ' ', p.last_name) AS provider_name,
+    p.credential,
+    s.specialty_name,
+    d.department_name
+FROM providers p
+JOIN specialties s ON p.specialty_id = s.specialty_id
+JOIN departments d ON p.department_id = d.department_id;
+
+
+
+
+-- dim_encounter_type: distinct values only exist as text in
+-- encounters.encounter_type -- extract and deduplicate.
+INSERT INTO dim_encounter_type (type_name)
+SELECT DISTINCT encounter_type FROM encounters;
+
+
+
+
+
+-- dim_diagnosis: direct copy
+INSERT INTO dim_diagnosis (diagnosis_id, icd10_code, icd10_description)
+SELECT diagnosis_id, icd10_code, icd10_description FROM diagnoses;
+
+-- dim_procedure: direct copy
+INSERT INTO dim_procedure (procedure_id, cpt_code, cpt_description)
+SELECT procedure_id, cpt_code, cpt_description FROM procedures;
