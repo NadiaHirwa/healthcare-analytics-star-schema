@@ -1,3 +1,19 @@
+Note on Lab Ambiguity: Table Count
+
+The lab states "8 normalized tables," but the given DDL defines 10:
+patients, specialties, departments, providers, encounters, diagnoses,
+encounter_diagnoses, procedures, encounter_procedures, billing.
+
+Assumption made: the stated count of 8 likely refers only to core
+business entity tables, treating encounter_diagnoses and
+encounter_procedures as junction/bridge tables rather than
+independent entities -- a reasonable, if unstated, counting
+convention. Proceeding with all 10 tables as given, since the DDL
+itself is unambiguous and complete; only the prose description's
+count appears imprecise.
+
+
+
 Decision 1: Fact Table Grain
 
 Chosen grain: One row per encounter (Option A)
