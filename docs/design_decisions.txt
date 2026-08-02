@@ -23,3 +23,43 @@ Tested against all 4 business questions:
 3 of 4 questions are encounter-level; the 1 exception (Q2) is served
 by bridge tables without forcing the fact table's grain down to
 diagnosis or procedure level.
+
+
+
+Decision 2: Dimension Tables
+
+dim_date: date_key (PK), full_date, year, month, month_name, quarter,
+day_of_week. Pre-computes everything DATE_FORMAT() was calculating at
+query time in Q1/Q4 -- fixes that bottleneck structurally.
+
+dim_patient: patient_key (PK), patient_id, mrn, age_group, gender.
+first_name/last_name deliberately EXCLUDED -- none of the 4 business
+questions need patient names, only counts/rates. Follows least-
+privilege principle: a name lookup, if ever needed, should be a
+separate, access-controlled path, not baked into the shared analytics
+dimension.
+
+dim_provider: provider_key (PK), provider_id, provider_name,
+credential, specialty_name, department_name (both denormalized directly
+onto this dimension, per Star Schema rule: dimensions link to the fact
+table, never to each other).
+
+dim_specialty: specialty_key (PK), specialty_id, specialty_name,
+specialty_code. Kept standalone in addition to being denormalized onto
+dim_provider, for when specialty is the primary analysis lens.
+ETL responsibility: any variant specialty naming in source data must
+be standardized to one canonical specialty_name before loading here
+(not an issue in current sample data, but a real rule for production).
+
+dim_department: department_key (PK), department_id, department_name,
+floor, capacity.
+
+dim_encounter_type: encounter_type_key (PK), type_name ('Outpatient',
+'Inpatient', 'ER'). Small, fixed-value dimension -- kept separate to
+allow future descriptive attributes without touching the fact table.
+
+Diagnoses and procedures: NOT modeled as direct fact table foreign
+keys. Since fact_encounters is one-row-per-encounter (Decision 1), and
+an encounter can have multiple diagnoses/procedures, these will be
+small lookup dimensions (dim_diagnosis, dim_procedure) connected via
+bridge tables instead -- see Decision 4.
