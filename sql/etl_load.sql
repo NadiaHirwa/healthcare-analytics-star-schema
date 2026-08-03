@@ -53,3 +53,4 @@ JOIN dim_provider dpr ON dpr.provider_id = e.provider_id
 JOIN dim_specialty ds ON ds.specialty_name = dpr.specialty_name
 JOIN dim_department ddept ON ddept.department_id = e.department_id
 JOIN dim_encounter_type det ON det.type_name = e.encounter_type;
+
