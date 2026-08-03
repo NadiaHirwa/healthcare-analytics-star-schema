@@ -145,3 +145,37 @@ summary table (refreshed on the same ETL schedule as the rest of the
 fact table) could pre-aggregate Question 2 the same way Decision 3
 handled Q1/Q3/Q4. Not built here, since it's beyond this lab's given
 scope, but a legitimate next optimization step worth noting.
+
+
+
+Correction to Decision 2 (discovered during Part 3.3 testing):
+
+encounter_type was originally given its own dimension table
+(dim_encounter_type), reasoned in Decision 2 as deserving separate
+treatment "to allow future descriptive attributes." In practice,
+this was an over-normalization mistake.
+
+When Question 1's star schema query was rewritten and measured
+(Part 3.3), it initially ran SLOWER than the OLTP original (435ms
+vs. 161ms) -- specifically because joining THREE dimensions (date,
+specialty, encounter_type) produced an unnecessary Cartesian-style
+join between the two smallest dimensions before reaching the fact
+table at all.
+
+Corrected: encounter_type is genuinely a DEGENERATE DIMENSION -- just
+3 fixed values ('Outpatient', 'Inpatient', 'ER') with no other
+attributes worth storing separately. It has been moved directly onto
+fact_encounters as a plain column (with its own index), and
+dim_encounter_type is no longer joined for queries like Q1 that only
+need the type label itself.
+
+Result after correction: 102ms, ~1.6x faster than the OLTP original --
+confirming the star schema design once the unnecessary join was
+removed.
+
+Lesson for this document: not every categorical attribute deserves
+its own dimension table. The test should be "does this have enough
+independent attributes to be worth a separate table," not "is it
+theoretically a category." dim_encounter_type remains in the schema
+(useful if type-level metadata is ever added later), but is no longer
+the default join path for queries that just need the label.
