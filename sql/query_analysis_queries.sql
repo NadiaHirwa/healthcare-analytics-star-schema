@@ -1,3 +1,5 @@
+USE healthcare_analytics;
+
 -- Question 1: Monthly Encounters by Specialty
 -- Business need: for each month + specialty, total encounters and
 -- unique patients, broken down by encounter type.
