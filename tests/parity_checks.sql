@@ -24,6 +24,13 @@ USE healthcare_analytics;
 -- plus natural overlap from random date generation), not a real
 -- epidemiological finding. Documented honestly, not presented as
 -- a real clinical statistic.
+--
+-- NOTE: this result (4,370) was captured BEFORE the Stage 4 RAND()
+-- bug fix (see generate_volume.sql Stage 4 comments, and Check 2
+-- below). Check 5 shows 4,060 readmissions, measured AFTER that
+-- fix -- the two numbers differ because the underlying dataset
+-- changed (buggy rows were deleted and regenerated), not because
+-- of any inconsistency in the checks themselves.
 -- ------------------------------------------------------------
 SELECT
     e1.encounter_type,
