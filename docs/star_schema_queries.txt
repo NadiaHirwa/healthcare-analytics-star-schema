@@ -43,3 +43,57 @@ made idx_encounter_date unusable in the OLTP version. But this gain
 was initially OFFSET by adding an unnecessary third dimension join --
 proving that denormalization only helps when the resulting joins are
 genuinely cheaper than what they replace, not automatically.
+
+
+
+
+
+QUESTION 2: Top Diagnosis-Procedure Pairs — Star Schema Rewrite
+
+This question splits into TWO genuinely different sub-questions,
+handled differently by the star schema -- documented honestly rather
+than picking one and hiding the other.
+
+--- Version A: "How many diagnoses/procedures per encounter?" ---
+(uses Decision 3's pre-aggregated diagnosis_count/procedure_count)
+
+SQL Query:
+SELECT diagnosis_count, procedure_count, COUNT(*) AS encounter_count
+FROM fact_encounters
+GROUP BY diagnosis_count, procedure_count
+ORDER BY encounter_count DESC;
+
+Execution time: ~13.4 ms
+Improvement factor: this question had NO fast path at all in OLTP --
+answering it there would require the same fan-trap join as the
+original Question 2. This is a genuinely NEW capability the star
+schema provides, not just a speedup of an existing query.
+
+Explanation: single table scan on fact_encounters, no joins at all.
+Direct payoff of Decision 3's pre-aggregation.
+
+--- Version B: "Specific diagnosis+procedure pair combinations" ---
+(the literal original Question 2, via bridge tables per Decision 4)
+
+SQL Query: [as written above]
+
+Execution time: ~218 ms (vs. ~381 ms OLTP original)
+Improvement factor: ~1.75x faster -- modest, NOT dramatic.
+
+Explanation: CONFIRMS Decision 4's predicted trade-off precisely.
+The fan trap persists structurally -- 78,370 intermediate rows
+generated from 52,246 starting rows, via the SAME two-junction-table
+explosion pattern as OLTP (bridge tables are still junction tables,
+just renamed with surrogate keys). The ~1.75x improvement likely
+comes from cheaper integer surrogate-key joins vs. OLTP's natural
+keys, not from eliminating the fan trap itself -- the fan trap is a
+STRUCTURAL problem that denormalization alone does not solve.
+
+Honest conclusion: for a business question needing full pair-level
+detail, the star schema offers a modest win. For a business question
+needing only counts (Version A), the star schema offers a
+transformative win by pre-computing the count at load time instead
+of deriving it via bridge-table joins at query time. This is the
+clearest evidence in this whole project that "star schema = faster"
+is not universally true -- it depends entirely on whether the
+question matches what was pre-aggregated.
