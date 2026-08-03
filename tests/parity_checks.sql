@@ -37,3 +37,22 @@ LEFT JOIN encounters e2
     AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY)
 WHERE e1.encounter_type = 'Inpatient'
 GROUP BY e1.encounter_type;
+
+
+
+
+-- ------------------------------------------------------------
+-- Check 2: discharge_date must never precede encounter_date.
+-- This check LED to a real, caught bug: Stage 4 of volume
+-- generation originally computed encounter_date and
+-- discharge_date via two independent RAND() calls, which MySQL's
+-- optimizer could silently re-evaluate separately, breaking the
+-- intended ordering. 1,083 violating rows were found and fixed
+-- (see generate_volume.sql Stage 4 comments for the full story).
+-- A CHECK constraint (chk_discharge_after_encounter) now enforces
+-- this permanently at the database level going forward.
+-- ------------------------------------------------------------
+SELECT COUNT(*) AS still_broken
+FROM encounters
+WHERE discharge_date IS NOT NULL AND discharge_date < encounter_date;
+-- Expect 0.

@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS encounters (
     FOREIGN KEY (patient_id) REFERENCES patients(patient_id),
     FOREIGN KEY (provider_id) REFERENCES providers(provider_id),
     FOREIGN KEY (department_id) REFERENCES departments(department_id),
-    INDEX idx_encounter_date (encounter_date)
+    INDEX idx_encounter_date (encounter_date),
+    CONSTRAINT chk_discharge_after_encounter
+        CHECK (discharge_date IS NULL OR discharge_date >= encounter_date)
 );
 
 CREATE TABLE IF NOT EXISTS diagnoses (

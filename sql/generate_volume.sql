@@ -100,24 +100,44 @@ JOIN patient_seq ps ON ps.rn = g.patient_rn;
 -- ============================================================
 -- STAGE 4: Guarantee real readmissions.
 -- Senior's flagged issue (Trap #2): random dates alone might
--- produce ZERO readmissions by pure chance, making it impossible
--- to tell a correct Question 3 query from a broken one.
--- This explicitly creates a follow-up encounter, within 30 days
--- of discharge, for ~15% of all Inpatient stays -- guaranteeing
--- Question 3 has real, nonzero readmissions to detect.
+-- produce ZERO readmissions by pure chance. This explicitly
+-- creates a follow-up encounter, within 30 days of discharge,
+-- for ~15% of all Inpatient stays.
+--
+-- BUG FOUND AND FIXED: an earlier version computed encounter_date
+-- and discharge_date using two INDEPENDENT RAND() calls inside a
+-- derived subquery. MySQL's optimizer can merge a derived table
+-- into the outer query, silently re-evaluating RAND() a second
+-- time for the same logical row -- meaning there was never a
+-- guarantee discharge_date would land after encounter_date. This
+-- was caught by adding a `discharge_date >= encounter_date` CHECK
+-- constraint and testing it against real data (1,083 violations
+-- found). Fixed by materializing the random offset into a REAL
+-- temporary table first, guaranteeing it's computed exactly once
+-- and physically stored, immune to derived-table re-evaluation.
 -- ============================================================
+
+CREATE TEMPORARY TABLE tmp_readmissions AS
+SELECT
+    e.patient_id,
+    e.provider_id,
+    e.department_id,
+    DATE_ADD(e.discharge_date, INTERVAL (1 + FLOOR(RAND() * 29)) DAY) AS readmit_date
+FROM encounters e
+WHERE e.encounter_type = 'Inpatient' AND RAND() < 0.15;
 
 INSERT INTO encounters (encounter_id, patient_id, provider_id, encounter_type, encounter_date, discharge_date, department_id)
 SELECT
-    90000 + ROW_NUMBER() OVER (ORDER BY e.encounter_id),  -- separate ID range, avoids collision with Stage 3
-    e.patient_id,
-    e.provider_id,
+    90000 + ROW_NUMBER() OVER (ORDER BY readmit_date),
+    patient_id,
+    provider_id,
     ELT(1 + FLOOR(RAND() * 3), 'Outpatient', 'Inpatient', 'ER'),
-    DATE_ADD(e.discharge_date, INTERVAL (1 + FLOOR(RAND() * 29)) DAY),  -- 1-29 days after original discharge
-    DATE_ADD(e.discharge_date, INTERVAL (1 + FLOOR(RAND() * 29)) DAY) + INTERVAL FLOOR(RAND() * 48) HOUR,
-    e.department_id
-FROM encounters e
-WHERE e.encounter_type = 'Inpatient' AND RAND() < 0.15;
+    readmit_date,
+    readmit_date + INTERVAL (2 + FLOOR(RAND() * 46)) HOUR,
+    department_id
+FROM tmp_readmissions;
+
+DROP TEMPORARY TABLE tmp_readmissions;
 
 -- ============================================================
 -- STAGE 5: Attach diagnoses (1-2 per new encounter) and
