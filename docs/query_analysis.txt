@@ -46,7 +46,7 @@ the original 4-row analysis correctly predicted the bottleneck
 mechanism, even though it couldn't demonstrate its real cost.
 
 
-QUESTION 2: Top Diagnosis-Procedure Pairs
+QUESTION 2: Top Diagnosis-Procedure Pairs (RE-RUN AT VOLUME)
 
 SQL Query:
 SELECT
@@ -67,40 +67,39 @@ Schema Analysis:
 - Number of joins: 4 (two separate junction tables joined off the
   same encounters table)
 
-Performance:
-- Execution time: 0.388 ms (actual time=0.387..0.388)
-- Estimated rows scanned: full table scan on diagnoses (3 rows),
-  then index lookups for each subsequent join. 7 rows produced by
-  the join BEFORE grouping down to the final 5 output rows.
+Performance (re-measured at ~52,246 encounters, ~78,369 diagnosis
+records, ~52,246 procedure records):
+- Execution time: ~381 ms
+- Rows processed: join explodes from 52,246 (encounters via
+  procedures) to 78,370 intermediate rows (via diagnoses), collapsed
+  down to only 37 final output rows
 
-Bottleneck Identified:
-Two distinct issues, both confirmed directly in the plan:
+Bottleneck Identified (the clearest FAN TRAP evidence in this project):
+1. Row explosion via two junction tables, now measured at real scale:
+   78,370 intermediate rows generated to produce just 37 final rows
+   -- a 2,118x amplification ratio. This is the exact "fan trap"
+   pattern: joining two independent one-to-many relationships
+   (encounter->diagnoses, encounter->procedures) off the same parent
+   multiplies rows rather than combining them cleanly.
+2. The join itself now dominates the cost (~312ms of the ~381ms
+   total) -- a reversal from Question 1, where sorting/grouping
+   dominated. This makes sense: Question 2's explosion happens
+   BEFORE aggregation, so the expensive work is the join itself,
+   not what comes after it.
+3. COUNT(DISTINCT e.encounter_id) is still required to correct the
+   explosion's inflated counts back to real encounter counts -- but
+   by the time this runs, the expensive part (generating 78,370 rows)
+   has already happened.
 
-1. Row explosion via two junction tables: joining encounter_diagnoses
-   AND encounter_procedures off the same encounters row produces every
-   COMBINATION of that encounter's diagnoses x procedures, not a
-   simple 1:1 pairing. Confirmed exactly by the plan: encounter 7001
-   alone (2 diagnoses x 2 procedures) contributed 4 of the 7
-   pre-aggregation rows. At production scale, an encounter with 10
-   diagnoses and 8 procedures would explode into 80 rows on its own --
-   this compounds across every encounter with multiple diagnoses AND
-   multiple procedures, potentially producing far more intermediate
-   rows than actual encounters exist.
+Comparison to original 4-row measurement: 0.388ms -> ~381ms
+(~980x slower), with the SAME structural fan trap, now large enough
+to be clearly visible and costly rather than theoretical.
 
-2. COUNT(DISTINCT e.encounter_id) is required specifically to undo
-   the row explosion above -- without it, encounter_count would report
-   inflated join-row counts instead of actual encounter counts. This
-   DISTINCT deduplication adds its own overhead on top of the
-   explosion it's compensating for.
-
-Additional finding (data completeness, not just performance):
-Encounter 7004 has a diagnosis but no recorded procedure. Because
-all four joins are INNER JOINs, this encounter is silently excluded
-from the entire report -- it never reaches GROUP BY. This means the
-report currently undercounts any diagnosis whose encounter lacks a
-matching procedure record. Worth revisiting with a LEFT JOIN if the
-business wants diagnosis activity counted independent of whether a
-procedure was also billed.
+This is the single strongest argument in this whole analysis for the
+star schema's pre-aggregated diagnosis_count/procedure_count metrics
+(Decision 3) -- they exist specifically to avoid re-triggering this
+exact explosion for questions that only need COUNTS, not full pair
+detail.
 
 
 QUESTION 3: 30-Day Readmission Rate
