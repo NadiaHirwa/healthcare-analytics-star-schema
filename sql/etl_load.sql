@@ -149,7 +149,26 @@ JOIN dim_specialty ds ON ds.specialty_name = dpr.specialty_name
 JOIN dim_department ddept ON ddept.department_id = e.department_id
 JOIN dim_encounter_type det ON det.type_name = e.encounter_type;
 
--- ============================================================
--- BRIDGE TABLE LOADS — NOT YET WRITTEN
--- (pending: bridge_encounter_diagnoses, bridge_encounter_procedures)
--- ============================================================
+
+
+-- bridge_encounter_diagnoses: resolves the encounter<->diagnosis
+-- many-to-many relationship (Decision 4). Joins natural keys from
+-- the OLTP junction table out to both surrogate keys.
+INSERT INTO bridge_encounter_diagnoses (encounter_key, diagnosis_key, diagnosis_sequence)
+SELECT
+    fe.encounter_key,
+    dd.diagnosis_key,
+    ed.diagnosis_sequence
+FROM encounter_diagnoses ed
+JOIN fact_encounters fe ON fe.encounter_id = ed.encounter_id
+JOIN dim_diagnosis dd ON dd.diagnosis_id = ed.diagnosis_id;
+
+-- bridge_encounter_procedures: same pattern, mirrored for procedures.
+INSERT INTO bridge_encounter_procedures (encounter_key, procedure_key, procedure_date)
+SELECT
+    fe.encounter_key,
+    dp.procedure_key,
+    ep.procedure_date
+FROM encounter_procedures ep
+JOIN fact_encounters fe ON fe.encounter_id = ep.encounter_id
+JOIN dim_procedure dp ON dp.procedure_id = ep.procedure_id;
