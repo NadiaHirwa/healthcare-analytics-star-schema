@@ -1,4 +1,4 @@
-QUESTION 1: Monthly Encounters by Specialty
+QUESTION 1: Monthly Encounters by Specialty (RE-RUN AT VOLUME)
 
 SQL Query:
 SELECT
@@ -15,38 +15,35 @@ ORDER BY encounter_month, s.specialty_name, e.encounter_type;
 
 Schema Analysis:
 - Tables joined: encounters, providers, specialties
-- Number of joins: 2 (encounters -> providers -> specialties)
+- Number of joins: 2
 
-Performance:
-- Execution time: 0.264 ms (measured via EXPLAIN ANALYZE, actual time=0.263..0.264)
-- Estimated rows scanned: 3 (providers scanned via specialty_id index,
-  then 3 matching encounter lookups via provider_id index) -- trivial
-  at this sample size (4 encounters total), but the plan SHAPE is the
-  real signal, not the raw number.
+Performance (re-measured after volume generation -- 52,246 encounters,
+5,003 patients, vs. original 4-row sample):
+- Execution time: ~161 ms (actual time=144..161 for the final
+  aggregate step; full plan spans ~161ms end to end)
+- Rows processed: 52,246 encounters joined and streamed through
+  before any grouping occurs
 
-Bottleneck Identified:
-Two compounding issues, confirmed directly in the EXPLAIN ANALYZE plan:
+Bottleneck Identified (confirmed and QUANTIFIED at real volume):
+1. DATE_FORMAT(e.encounter_date, '%Y-%m') in GROUP BY still makes
+   idx_encounter_date completely unusable -- confirmed by its total
+   absence from this plan, exactly as predicted at 4-row scale. The
+   difference is we can now SEE the cost: MySQL must sort and group
+   all 52,246 rows without any date-index assistance.
+2. COUNT(DISTINCT e.patient_id) forces deduplication across the full
+   52,246-row result before it can be trusted -- part of the final
+   ~161ms Group aggregate step.
+3. NEW at this scale: the join itself (encounters -> providers, via
+   provider_id, looped once per of only 3 providers) contributes
+   roughly 43ms on its own. This is a REASONABLE plan for 3 providers,
+   but flags a scalability concern: this exact per-provider loop
+   strategy may not hold up gracefully with hundreds of providers.
 
-1. DATE_FORMAT(e.encounter_date, '%Y-%m') wraps the indexed column
-   (encounter_date has idx_encounter_date) inside a function call in
-   the GROUP BY. MySQL cannot use the index's sort order to group by a
-   *computed* value -- it must calculate DATE_FORMAT() for every row
-   first, then group the results afterward. Confirmed by the plan:
-   idx_encounter_date is never referenced anywhere in the execution
-   plan, even though it exists on this table.
-
-2. COUNT(DISTINCT e.patient_id) requires MySQL to track which patient
-   IDs it has already counted within each group (via internal sorting
-   or a hash structure) to avoid double-counting repeat visits. This
-   is inherently more expensive than a plain COUNT(*), and the cost
-   grows with the number of repeat-visit patients in the real dataset.
-
-At 4 rows, both costs are invisible (0.264ms total). At production
-scale (millions of encounters), MySQL would be forced to compute
-DATE_FORMAT() over every single row before any index could help
-narrow down "which month" -- turning what should be an index-assisted
-range scan into something closer to a full table scan, compounded by
-the DISTINCT deduplication cost on top.
+Comparison to original 4-row measurement: 0.264ms -> ~161ms
+(~610x slower in absolute terms) purely from data volume, with the
+IDENTICAL query and IDENTICAL missing-index problem. This confirms
+the original 4-row analysis correctly predicted the bottleneck
+mechanism, even though it couldn't demonstrate its real cost.
 
 
 QUESTION 2: Top Diagnosis-Procedure Pairs
