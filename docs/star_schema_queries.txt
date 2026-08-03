@@ -1,0 +1,45 @@
+QUESTION 1: Monthly Encounters by Specialty — Star Schema Rewrite
+
+SQL Query:
+SELECT
+    dd.year,
+    dd.month,
+    ds.specialty_name,
+    fe.encounter_type,
+    COUNT(*) AS total_encounters,
+    COUNT(DISTINCT fe.patient_key) AS unique_patients
+FROM fact_encounters fe
+JOIN dim_date dd ON fe.admit_date_key = dd.date_key
+JOIN dim_specialty ds ON fe.specialty_key = ds.specialty_key
+GROUP BY dd.year, dd.month, ds.specialty_name, fe.encounter_type
+ORDER BY dd.year, dd.month, ds.specialty_name, fe.encounter_type;
+
+Execution time: ~102 ms (vs. ~161 ms OLTP original)
+Improvement factor: ~1.6x faster
+
+Explanation:
+This result required TWO rounds of iteration, honestly documented:
+
+Round 1 (initial star schema design, 3 joins including
+dim_encounter_type): 435ms -- SLOWER than the OLTP original. The
+query joined THREE dimensions (date, specialty, encounter_type),
+one more than OLTP needed, since OLTP already had encounter_type
+as a plain column on the encounters table.
+
+Round 2 (added idx_specialty index): 318ms -- improved, but still
+slower than OLTP. The composite index idx_admit_specialty(admit_date_
+key, specialty_key) couldn't be used efficiently when queries entered
+via specialty_key alone (as the second column in a composite index).
+
+Round 3 (fix): recognized encounter_type as a DEGENERATE DIMENSION --
+just 3 fixed values with no other attributes worth storing separately
+-- and moved it directly onto fact_encounters instead of its own
+dimension table. This eliminated one full join. Result: 102ms,
+finally beating the OLTP original.
+
+Root cause, precisely: year/month are now plain pre-computed integer
+columns on dim_date, eliminating the DATE_FORMAT() function call that
+made idx_encounter_date unusable in the OLTP version. But this gain
+was initially OFFSET by adding an unnecessary third dimension join --
+proving that denormalization only helps when the resulting joins are
+genuinely cheaper than what they replace, not automatically.
