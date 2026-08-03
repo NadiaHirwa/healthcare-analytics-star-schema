@@ -179,3 +179,51 @@ independent attributes to be worth a separate table," not "is it
 theoretically a category." dim_encounter_type remains in the schema
 (useful if type-level metadata is ever added later), but is no longer
 the default join path for queries that just need the label.
+
+
+Correction to Decision 2 (age_group -> age_at_encounter):
+
+dim_patient originally included a pre-computed age_group column
+(e.g., '50-59'), derived from date_of_birth vs. CURDATE() at ETL
+load time. This was a design mistake, not caught until the ETL
+narrative was written out in full (etl_design.txt): age_group would
+silently DRIFT every time the ETL reloads. A patient's bucket shifts
+years later even though nothing about the patient actually changed
+-- meaning a historical report re-run after a future reload could
+silently show a different age bucket for the same past encounter.
+
+Corrected: dim_patient now stores date_of_birth directly (a fact
+that never changes), and age_at_encounter is computed on the FACT
+table instead -- from the patient's birthdate against THIS specific
+encounter's date. This represents a fixed historical fact (how old
+the patient was at the time of that particular visit), which never
+needs recalculating on a later reload, unlike a dimension-level
+age bucket tied to "today."
+
+Lesson for this document, same theme as the encounter_type
+correction above: a derived value's correctness can depend on WHEN
+it's computed and WHAT it's computed relative to, not just what
+formula is used. Age relative to "today" belongs on neither the
+dimension nor treated as static -- it only makes sense computed
+fresh, per fact, relative to that fact's own date.
+
+
+Correction/Addition to Decision 2 (role-playing dates):
+
+The original Decision 2 described a single dim_date table with no
+mention of how it would be referenced from the fact table. In
+practice, fact_encounters needs to reference THREE conceptually
+different dates: when the encounter began (encounter_date), when it
+ended (discharge_date), and when the associated bill was filed
+(billing.claim_date). A single date_key foreign key cannot represent
+all three simultaneously.
+
+Resolved as a ROLE-PLAYING DIMENSION: one physical dim_date table,
+referenced by three separate foreign keys on fact_encounters
+(admit_date_key, discharge_date_key, claim_date_key). This is a
+standard dimensional modeling pattern for exactly this situation --
+the same dimension "plays" multiple roles relative to a single fact
+row. discharge_date_key and claim_date_key are nullable, since not
+every encounter has discharged yet, and not every encounter has an
+associated billing claim (confirmed directly in the OLTP data:
+encounters 7003 and 7004 have no billing row at all).
