@@ -97,3 +97,44 @@ of deriving it via bridge-table joins at query time. This is the
 clearest evidence in this whole project that "star schema = faster"
 is not universally true -- it depends entirely on whether the
 question matches what was pre-aggregated.
+
+
+
+QUESTION 3: 30-Day Readmission Rate — Star Schema Rewrite
+
+SQL Query:
+SELECT
+    ds.specialty_name,
+    COUNT(*) AS total_inpatient_discharges,
+    SUM(fe.readmission_flag) AS readmissions_within_30_days,
+    ROUND(SUM(fe.readmission_flag) / COUNT(*) * 100, 2) AS readmission_rate_pct
+FROM fact_encounters fe
+JOIN dim_specialty ds ON fe.specialty_key = ds.specialty_key
+WHERE fe.encounter_type = 'Inpatient'
+GROUP BY ds.specialty_name
+ORDER BY readmission_rate_pct DESC;
+
+Execution time: ~39.7 ms (vs. ~212 ms OLTP original)
+Improvement factor: ~5.3x faster -- the largest speedup of all 4
+questions.
+
+Explanation: this is PRECOMPUTATION, not a better join -- worth
+explicitly separating from Question 1's gain, which came from
+removing a join (fewer hops through fewer tables). Here, the entire
+self-join (encounters compared against themselves, per patient,
+within a 30-day window) was computed ONCE during ETL load and
+compressed into a single boolean column, readmission_flag. The star
+schema query never touches the self-join logic at all -- it's a
+plain filter + aggregation over a pre-computed value.
+
+The OLTP self-join required ~181,000 row examinations (15,602
+discharges x an average 11.6 candidate encounters each, per the
+Part 2 EXPLAIN ANALYZE). That entire cost was moved to ETL load time,
+where it happens once per data refresh rather than once per analyst
+query -- precisely the "spend time once so every query afterwards
+is cheap" principle underlying the whole star schema approach.
+
+This result also benefits from the encounter_type degenerate
+dimension fix (Question 1's correction) -- WHERE fe.encounter_type =
+'Inpatient' filters directly on the fact table via idx_encounter_type,
+no dimension join required for that condition either.
