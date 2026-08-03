@@ -1,87 +1,143 @@
--- dim_date: generate one row per distinct date actually appearing
--- in encounters (encounter_date or discharge_date), pre-computing
--- year/month/quarter/day_of_week so no function calls are needed
--- at query time (fixes Q1/Q4's DATE_FORMAT bottleneck structurally).
+ETL Design: OLTP to Star Schema
 
-INSERT INTO dim_date (date_key, full_date, year, month, month_name, quarter, day_of_week)
-SELECT DISTINCT
-    CAST(DATE_FORMAT(d, '%Y%m%d') AS UNSIGNED) AS date_key,
-    d AS full_date,
-    YEAR(d) AS year,
-    MONTH(d) AS month,
-    MONTHNAME(d) AS month_name,
-    QUARTER(d) AS quarter,
-    DAYNAME(d) AS day_of_week
-FROM (
-    SELECT DATE(encounter_date) AS d FROM encounters
-    UNION
-    SELECT DATE(discharge_date) AS d FROM encounters WHERE discharge_date IS NOT NULL
-) AS all_dates;
+1. DIMENSION LOAD LOGIC
 
--- dim_patient: pulls from patients, computing age_group,
--- deliberately excluding first_name/last_name (Decision 2, PII).
+dim_date is generated, not copied -- there is no "dates" table in
+the source system. We collect every DISTINCT date that appears
+across three source columns (encounters.encounter_date,
+encounters.discharge_date, billing.claim_date), since the fact
+table needs to look up all three as separate "roles" of the same
+date dimension (a role-playing dimension -- see design_decisions.txt).
+For each distinct date, year/month/quarter/day_of_week are
+pre-computed ONCE here, specifically so no analyst query ever needs
+to call DATE_FORMAT() or YEAR() at query time -- this directly fixes
+the bottleneck measured in Part 2, Questions 1 and 4.
 
-INSERT INTO dim_patient (patient_id, mrn, age_group, gender)
-SELECT
-    patient_id,
-    mrn,
-    CASE
-        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 18 THEN 'Under 18'
-        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 30 THEN '18-29'
-        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 50 THEN '30-49'
-        WHEN TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) < 65 THEN '50-64'
-        ELSE '65+'
-    END AS age_group,
-    gender
-FROM patients;
+dim_patient is a near-direct copy of the patients table, with two
+deliberate differences: (1) first_name/last_name are excluded
+entirely, per the least-privilege PII decision (Decision 2) -- none
+of our four business questions require patient identity, only
+counts and rates; (2) date_of_birth is kept as-is rather than
+pre-computing an age bucket, because age is only meaningful relative
+to a specific point in time. Computing "age_group" once and storing
+it would silently go stale every time the dimension is reloaded
+(a patient's bucket would shift years later even though nothing
+about them actually changed) -- this was an early design mistake,
+caught and corrected (see design_decisions.txt, age_at_encounter
+correction). Age is instead computed per-encounter, on the fact
+table, where it represents a fixed historical fact that never drifts.
 
+dim_specialty, dim_department, dim_diagnosis, dim_procedure are
+direct copies of their OLTP counterparts -- no transformation logic
+needed for this dataset. In a production system with real specialty
+naming inconsistencies ("Cardiology" vs "CARD" vs "Cardio"), this is
+where a standardization/mapping step would be added, before the
+canonical name reaches the dimension.
 
+dim_provider denormalizes specialty_name and department_name
+directly onto the provider row, requiring a join out to specialties
+and departments -- but that join happens ONCE, here, at load time.
+Every analyst query afterward reads a flat row with no join required
+for that context. This is the general ETL principle underlying the
+whole star schema: pay the join cost once, not per query.
 
+dim_encounter_type extracts the distinct encounter_type values
+directly from the encounters table.
 
--- dim_specialty: direct copy; ETL would add name-standardization
--- logic here if source data had naming inconsistencies (Decision 2)
-INSERT INTO dim_specialty (specialty_id, specialty_name, specialty_code)
-SELECT specialty_id, specialty_name, specialty_code FROM specialties;
+Handling updates to dimensions: dim_date, dim_specialty,
+dim_department, dim_diagnosis, dim_procedure change rarely (new
+codes added occasionally). These follow a Type 1 SCD approach
+(simple overwrite/insert-new-only on reload) since no historical
+tracking of "what a specialty used to be called" is needed.
+dim_patient and dim_provider can genuinely change over time (a
+provider might switch specialty). A production system handling
+this rigorously would consider Type 2 SCD (versioned rows with
+valid_from/valid_to) so a historical encounter still reflects the
+provider's specialty AT THE TIME of that encounter. This project
+uses the simpler Type 1 approach and documents that as a known
+scope limitation, not a silent gap.
 
--- dim_department: direct copy
-INSERT INTO dim_department (department_id, department_name, floor, capacity)
-SELECT department_id, department_name, floor, capacity FROM departments;
+2. FACT TABLE LOAD LOGIC
 
+For each OLTP encounter, dimension keys are found by joining out
+to each dimension on its NATURAL key (patient_id, provider_id,
+specialty_name, department_id, encounter_type) and reading back
+the corresponding SURROGATE key. This join only happens once, during
+load -- the fact table stores the resulting surrogate keys directly,
+so no analyst query ever needs to repeat this lookup.
 
+Three separate date lookups are performed per encounter (admit,
+discharge, claim), against the SAME physical dim_date table --
+matching the role-playing dimension pattern. discharge_date_key and
+claim_date_key use LEFT JOINs specifically, since not every
+encounter has discharged yet, and not every encounter has a billing
+claim (confirmed in Part 2: encounters 7003/7004 have no billing
+row at all). An INNER JOIN here would silently drop those encounters
+from the fact table entirely -- exactly the kind of missing-data
+handling this section is meant to address.
 
+Four metrics are pre-aggregated at load time, using correlated
+subqueries against the OLTP source, so they never need recomputing
+at query time:
+  - diagnosis_count / procedure_count: COUNT() against the
+    respective junction tables, per encounter.
+  - total_allowed: SUM(billing.allowed_amount) per encounter,
+    COALESCE'd to 0 for encounters with no billing row (rather than
+    leaving NULL, which would need special-case handling in every
+    downstream SUM()).
+  - readmission_flag: reproduces Part 2 Question 3's self-join logic
+    exactly (same patient, later encounter, within 30 days of
+    discharge), but restricted to ONLY Inpatient encounters as the
+    trigger event -- an omission in an early draft of this logic
+    incorrectly flagged non-Inpatient encounters, caught by manually
+    verifying output against expected values before proceeding.
 
--- dim_provider: denormalizes specialty_name and department_name
--- directly onto the provider row (Decision 2) -- requires joining
--- OLTP providers out to specialties/departments ONCE here, at load
--- time, so no analyst query ever needs that join again.
+age_at_encounter is computed as TIMESTAMPDIFF(YEAR, patient's
+date_of_birth, THIS encounter's date) -- calculated fresh for each
+encounter, so it reflects the patient's true age at the time of that
+specific visit, and never needs recalculating on a later reload.
 
-INSERT INTO dim_provider (provider_id, provider_name, credential, specialty_name, department_name)
-SELECT
-    p.provider_id,
-    CONCAT(p.first_name, ' ', p.last_name) AS provider_name,
-    p.credential,
-    s.specialty_name,
-    d.department_name
-FROM providers p
-JOIN specialties s ON p.specialty_id = s.specialty_id
-JOIN departments d ON p.department_id = d.department_id;
+Handling missing data: encounters with no discharge_date (still
+active) or no billing row (7003, 7004, and roughly 10% of generated
+volume) are preserved via LEFT JOINs with NULL-able foreign keys
+(discharge_date_key, claim_date_key), rather than being dropped or
+given a fabricated placeholder date.
 
+3. BRIDGE TABLE LOAD LOGIC
 
+bridge_encounter_diagnoses and bridge_encounter_procedures are
+populated by joining each OLTP junction table (encounter_diagnoses,
+encounter_procedures) out to the already-loaded fact_encounters and
+dim_diagnosis/dim_procedure tables, translating natural keys into
+surrogate keys on both sides. These must load AFTER fact_encounters,
+since they reference its surrogate encounter_key.
 
+4. REFRESH STRATEGY
 
--- dim_encounter_type: distinct values only exist as text in
--- encounters.encounter_type -- extract and deduplicate.
-INSERT INTO dim_encounter_type (type_name)
-SELECT DISTINCT encounter_type FROM encounters;
+For this project's scope, a full reload (truncate and reinsert) is
+used after any OLTP data change, since the dataset is small enough
+that this completes in seconds. In production, at real scale, this
+would be replaced with an INCREMENTAL load: only encounters created
+or modified since the last load timestamp would be processed,
+identified via a last_modified column or change-data-capture on the
+OLTP side (neither of which exists in this lab's given schema, but
+would be a necessary addition for a true production pipeline).
 
+Refresh cadence: nightly batch is appropriate for this workload --
+the business questions (revenue, encounter volume, readmission rate)
+are reviewed in periodic reports, not real-time dashboards, so a
+day's staleness is an acceptable trade-off for the performance gained
+(see reflection.md for the full trade-off discussion).
 
-
-
-
--- dim_diagnosis: direct copy
-INSERT INTO dim_diagnosis (diagnosis_id, icd10_code, icd10_description)
-SELECT diagnosis_id, icd10_code, icd10_description FROM diagnoses;
-
--- dim_procedure: direct copy
-INSERT INTO dim_procedure (procedure_id, cpt_code, cpt_description)
-SELECT procedure_id, cpt_code, cpt_description FROM procedures;
+Late-arriving facts: a billing claim, diagnosis, or procedure record
+that arrives in the OLTP system AFTER its parent encounter has
+already been loaded into the star schema (e.g., a claim gets
+processed a few days after the visit) would require an UPDATE to the
+existing fact row's pre-aggregated metrics (total_allowed,
+diagnosis_count, etc.), not a fresh INSERT -- since the encounter
+already has a fact row. A production ETL would need explicit
+"has this encounter already changed downstream" detection logic to
+trigger this kind of update; this project's simple full-reload
+approach handles this correctly by construction (every reload
+recomputes every metric from current OLTP state), but would not
+scale to production data volumes.
