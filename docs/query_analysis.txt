@@ -164,7 +164,9 @@ Comparison to original 4-row measurement: 0.191ms -> ~212ms
 queries -- consistent with self-joins being the most volume-sensitive
 operation type, even with an incidental supporting index in place.
 
-QUESTION 4: Revenue by Specialty & Month
+
+
+QUESTION 4: Revenue by Specialty & Month (RE-RUN AT VOLUME)
 
 SQL Query:
 SELECT
@@ -178,42 +180,37 @@ JOIN specialties s ON p.specialty_id = s.specialty_id
 GROUP BY encounter_month, s.specialty_name
 ORDER BY encounter_month, total_revenue DESC;
 
+
 Schema Analysis:
 - Tables joined: billing, encounters, providers, specialties
-- Number of joins: 3 (billing -> encounters -> providers -> specialties)
+- Number of joins: 3
 
-Performance:
-- Execution time: 0.269 ms (actual time=0.269..0.269)
-- Estimated rows scanned: table scan on billing (2 rows -- the whole
-  table, since it's tiny), then single-row index lookups all the way
-  through encounters, providers, and specialties via primary keys.
+Performance (re-measured at 47,020 billing rows, 52,246 encounters):
+- Execution time: ~166 ms
+- Rows processed: full join chain touches 47,020 billing rows joined
+  through to 52,246 encounters, collapsed to 219 final grouped rows
+  (specialty x month combinations)
 
-Bottleneck Identified:
-Two separate issues, one repeated from Question 1, one new:
+Bottleneck Identified (both predicted issues confirmed at real scale):
+1. DATE_FORMAT() in GROUP BY still prevents idx_encounter_date usage
+   -- same recurring issue as Question 1, now costing real time
+   across 52,246 rows instead of being invisible at 4-row scale.
+2. "Aggregate using temporary table" confirmed again at volume,
+   caused by ORDER BY total_revenue DESC not matching the GROUP BY
+   columns -- exactly the same structural cause identified at 4-row
+   scale, now with a measurable cost attached (~37ms of the ~166ms
+   total spent building and sorting the 219-row temporary structure).
 
-1. DATE_FORMAT(e.encounter_date, '%Y-%m') again wraps the indexed
-   encounter_date column inside GROUP BY, meaning idx_encounter_date
-   is unusable here for the same reason as Question 1 -- confirmed by
-   its absence anywhere in this plan too. This is a RECURRING pattern
-   across this schema's business questions, not a one-off -- worth
-   fixing structurally (e.g. via a proper dim_date in the star schema,
-   see Part 3) rather than patching query by query.
+Notably, this was the SECOND-FASTEST of the 4 queries at volume
+(166ms), despite carrying two confirmed bottlenecks -- because the
+final result set (219 grouped rows) is small. This contrasts sharply
+with Question 2's fan trap, where the INTERMEDIATE row count (78,370,
+before any reduction) was the real cost driver. This is a genuinely
+useful distinction: a query's bottleneck can live in either its
+GROUP BY/ORDER BY mechanics (Q1, Q4) or in row multiplication before
+aggregation even starts (Q2) -- two different problems requiring two
+different fixes in the star schema design.
 
-2. NEW bottleneck not seen in Questions 1-3: "Aggregate using
-   temporary table" / "Table scan on <temporary>". This is caused
-   specifically by ORDER BY total_revenue DESC -- ordering by a
-   computed SUM() that does not match the GROUP BY columns forces
-   MySQL to fully materialize the grouped results into a temporary
-   table before it can sort them, rather than streaming results
-   directly the way Question 1's ORDER BY (which mirrored its own
-   GROUP BY columns exactly) was able to. At production scale, this
-   temporary table would need to hold every specialty+month
-   combination in memory (or spill to disk if large enough) before
-   any sorting can begin -- a materially different, and potentially
-   worse, cost profile than a simple index-assisted sort.
-
-The underlying join chain itself (billing -> encounters -> providers
--> specialties) is efficient at this scale -- every step after the
-initial billing table scan uses a primary-key index lookup. The real
-bottlenecks here are both about the GROUP BY / ORDER BY design, not
-the joins themselves.
+Comparison to original 4-row measurement: 0.269ms -> ~166ms
+(~617x slower), consistent with the same structural bottlenecks now
+made visible at realistic scale.
