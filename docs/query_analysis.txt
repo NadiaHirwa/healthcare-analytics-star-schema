@@ -102,7 +102,7 @@ exact explosion for questions that only need COUNTS, not full pair
 detail.
 
 
-QUESTION 3: 30-Day Readmission Rate
+QUESTION 3: 30-Day Readmission Rate (RE-RUN AT VOLUME)
 
 SQL Query:
 SELECT
@@ -122,41 +122,47 @@ WHERE e1.encounter_type = 'Inpatient'
 GROUP BY s.specialty_name
 ORDER BY readmission_rate_pct DESC;
 
+
 Schema Analysis:
 - Tables joined: encounters (self-joined as e1/e2), providers,
   specialties
-- Number of joins: 3 (2 regular joins to providers/specialties,
-  1 self-join back to encounters for the readmission check)
+- Number of joins: 3
 
-Performance:
-- Execution time: 0.191 ms (actual time=0.191..0.191)
-- Estimated rows scanned: full table scan on encounters as e1 (4 rows,
-  filtered down to 1 Inpatient row), then an index lookup on e2 using
-  patient_id (2 candidate rows found, 0 survived the date-range filter)
+Performance (re-measured at ~52,246 encounters, 15,602 of them
+Inpatient discharges):
+- Execution time: ~212 ms
+- Rows processed: 15,602 inpatient discharges, each checked against
+  an average of 11.6 candidate encounters via the self-join, filtered
+  down to an average of 0.292 actual readmissions per discharge
+  (matching the confirmed 28% readmission rate)
 
-Bottleneck Identified:
-Self-joins are inherently the most expensive join type at scale,
-because the SAME table must be scanned/indexed twice per row being
-evaluated -- once as "the discharge," once as "the possible
-readmission." Here, patient_id has no dedicated index (only
-encounter_date and claim_date have explicit indexes in this schema),
-so MySQL relied on an implicit lookup via patient_id -- confirmed in
-the plan as "Index lookup on e2 using patient_id," which only works
-efficiently because the table is tiny. At production scale (millions
-of encounters), a self-join filtering by patient_id AND a date range
-would need a proper composite index on (patient_id, encounter_date)
-to avoid degrading toward a full self-cross-reference of the table --
-effectively comparing every discharge against every OTHER encounter
-for that patient, repeated across every patient in the system.
+Bottleneck Identified (with a genuinely important discovery):
+The self-join is real, measurable work: approximately 15,602 x 11.6
+~= 181,000 row examinations just for the readmission check. However,
+this query performed BETTER than expected, and better than Question
+2's fan trap, for one specific reason confirmed directly in the plan:
 
-Result note (not a bug): in this sample data, the only inpatient
-discharge (encounter 7002, patient 1001, discharged 2024-06-06) has
-no subsequent encounter within 30 days. The plan confirms this
-directly -- 2 candidate encounters were found for patient 1001 via
-the patient_id lookup, but 0 survived the date-range filter. This
-correctly produces readmission_rate_pct = 0.00 for Cardiology, the
-only specialty with any inpatient discharges in this dataset.
+"Index lookup on e2 using patient_id" -- MySQL is using an index on
+patient_id, even though oltp_schema.sql never explicitly created one.
+This is because MySQL AUTOMATICALLY creates an index on any column
+declared as a FOREIGN KEY, to support the constraint check efficiently
+(encounters.patient_id references patients.patient_id). This implicit
+index has been silently helping this exact query all along -- we
+simply couldn't observe its effect at 4-row scale.
 
+At true production scale (millions of encounters, thousands of
+patients with many visits each), this self-join would still be the
+single most expensive OPERATION TYPE in this analysis (self-joins
+scale worse than simple joins, since the same table is scanned/
+indexed twice per comparison) -- but the existing FK-driven index
+meaningfully softens what would otherwise be a much starker
+bottleneck, as the original 4-row analysis (written before volume
+existed) could not have known to mention.
+
+Comparison to original 4-row measurement: 0.191ms -> ~212ms
+(~1,110x slower), the largest relative slowdown of any of the 4
+queries -- consistent with self-joins being the most volume-sensitive
+operation type, even with an incidental supporting index in place.
 
 QUESTION 4: Revenue by Specialty & Month
 
