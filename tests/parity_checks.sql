@@ -1,11 +1,106 @@
 -- ============================================================
--- Healthcare Analytics Lab — Data Sanity Checks
--- These are manual, hand-run checks (not an automated test
--- harness) verifying key assumptions about the generated data
--- before trusting any performance numbers built on top of it.
+-- Healthcare Analytics Lab — Test Runner
+-- Section 1: run ALL checks in one query, one result set.
+-- Section 2: the same checks, run individually, with full
+-- narrative on what each one found (including two real bugs
+-- caught during testing). Use Section 1 for a quick pass/fail
+-- pass; use Section 2 when you need the story behind a result.
 -- ============================================================
 
 USE healthcare_analytics;
+
+-- ============================================================
+-- SECTION 1: Unified runner — all 6 checks, one result set
+-- ============================================================
+
+SELECT 'Check 1: Real readmissions exist' AS check_name,
+       '> 0' AS expected,
+       CAST((SELECT COUNT(*) FROM encounters e1
+             WHERE e1.encounter_type = 'Inpatient'
+               AND EXISTS (SELECT 1 FROM encounters e2
+                           WHERE e2.patient_id = e1.patient_id
+                             AND e2.encounter_id <> e1.encounter_id
+                             AND e2.encounter_date > e1.discharge_date
+                             AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY)))
+            AS CHAR) AS actual,
+       IF((SELECT COUNT(*) FROM encounters e1
+           WHERE e1.encounter_type = 'Inpatient'
+             AND EXISTS (SELECT 1 FROM encounters e2
+                         WHERE e2.patient_id = e1.patient_id
+                           AND e2.encounter_id <> e1.encounter_id
+                           AND e2.encounter_date > e1.discharge_date
+                           AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY))) > 0,
+          'PASS', 'FAIL') AS status
+
+UNION ALL
+
+SELECT 'Check 2: No discharge before encounter',
+       '0',
+       CAST((SELECT COUNT(*) FROM encounters
+             WHERE discharge_date IS NOT NULL AND discharge_date < encounter_date) AS CHAR),
+       IF((SELECT COUNT(*) FROM encounters
+           WHERE discharge_date IS NOT NULL AND discharge_date < encounter_date) = 0,
+          'PASS', 'FAIL')
+
+UNION ALL
+
+SELECT 'Check 3: Revenue matches OLTP exactly',
+       CAST((SELECT SUM(allowed_amount) FROM billing) AS CHAR),
+       CAST((SELECT SUM(total_allowed) FROM fact_encounters) AS CHAR),
+       IF((SELECT SUM(allowed_amount) FROM billing) = (SELECT SUM(total_allowed) FROM fact_encounters),
+          'PASS', 'FAIL')
+
+UNION ALL
+
+SELECT 'Check 4: Encounter counts match exactly',
+       CAST((SELECT COUNT(*) FROM encounters) AS CHAR),
+       CAST((SELECT COUNT(*) FROM fact_encounters) AS CHAR),
+       IF((SELECT COUNT(*) FROM encounters) = (SELECT COUNT(*) FROM fact_encounters),
+          'PASS', 'FAIL')
+
+UNION ALL
+
+SELECT 'Check 5: readmission_flag matches live self-join',
+       CAST((SELECT COUNT(DISTINCT e1.encounter_id) FROM encounters e1
+             WHERE e1.encounter_type = 'Inpatient'
+               AND EXISTS (SELECT 1 FROM encounters e2
+                           WHERE e2.patient_id = e1.patient_id
+                             AND e2.encounter_id <> e1.encounter_id
+                             AND e2.encounter_date > e1.discharge_date
+                             AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY))) AS CHAR),
+       CAST((SELECT SUM(readmission_flag) FROM fact_encounters) AS CHAR),
+       IF((SELECT COUNT(DISTINCT e1.encounter_id) FROM encounters e1
+           WHERE e1.encounter_type = 'Inpatient'
+             AND EXISTS (SELECT 1 FROM encounters e2
+                         WHERE e2.patient_id = e1.patient_id
+                           AND e2.encounter_id <> e1.encounter_id
+                           AND e2.encounter_date > e1.discharge_date
+                           AND e2.encounter_date <= DATE_ADD(e1.discharge_date, INTERVAL 30 DAY)))
+          = (SELECT SUM(readmission_flag) FROM fact_encounters),
+          'PASS', 'FAIL')
+
+UNION ALL
+
+SELECT 'Check 6: Per-row diagnosis_count matches OLTP',
+       '0 mismatches',
+       CONCAT((SELECT COUNT(*) FROM fact_encounters fe
+               JOIN (SELECT encounter_id, COUNT(*) AS actual_count
+                     FROM encounter_diagnoses GROUP BY encounter_id) actual
+                 ON actual.encounter_id = fe.encounter_id
+               WHERE fe.diagnosis_count <> actual.actual_count), ' mismatches'),
+       IF((SELECT COUNT(*) FROM fact_encounters fe
+           JOIN (SELECT encounter_id, COUNT(*) AS actual_count
+                 FROM encounter_diagnoses GROUP BY encounter_id) actual
+             ON actual.encounter_id = fe.encounter_id
+           WHERE fe.diagnosis_count <> actual.actual_count) = 0,
+          'PASS', 'FAIL');
+
+
+-- ============================================================
+-- SECTION 2: Individual checks with full narrative
+-- (same 6 checks, run one at a time, with the story behind
+-- what each one found during development)
+-- ============================================================
 
 -- ------------------------------------------------------------
 -- Check 1: Real readmissions exist after volume generation.
@@ -26,7 +121,7 @@ USE healthcare_analytics;
 -- a real clinical statistic.
 --
 -- NOTE: this result (4,370) was captured BEFORE the Stage 4 RAND()
--- bug fix (see generate_volume.sql Stage 4 comments, and Check 2
+-- bug fix (see generate_volume.sql Stage 4 comments, and Check 5
 -- below). Check 5 shows 4,060 readmissions, measured AFTER that
 -- fix -- the two numbers differ because the underlying dataset
 -- changed (buggy rows were deleted and regenerated), not because
@@ -46,8 +141,6 @@ WHERE e1.encounter_type = 'Inpatient'
 GROUP BY e1.encounter_type;
 
 
-
-
 -- ------------------------------------------------------------
 -- Check 2: discharge_date must never precede encounter_date.
 -- This check LED to a real, caught bug: Stage 4 of volume
@@ -63,7 +156,6 @@ SELECT COUNT(*) AS still_broken
 FROM encounters
 WHERE discharge_date IS NOT NULL AND discharge_date < encounter_date;
 -- Expect 0.
-
 
 
 -- ------------------------------------------------------------
