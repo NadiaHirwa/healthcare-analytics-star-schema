@@ -227,3 +227,31 @@ row. discharge_date_key and claim_date_key are nullable, since not
 every encounter has discharged yet, and not every encounter has an
 associated billing claim (confirmed directly in the OLTP data:
 encounters 7003 and 7004 have no billing row at all).
+
+
+Known Limitations (not enforced in code, documented here since there
+is no other place a code comment or constraint could show them):
+
+1. Question 2's OLTP query silently excludes incomplete encounters.
+Because it joins encounter_diagnoses and encounter_procedures with
+INNER JOIN, any encounter with a diagnosis but no procedure record
+(or vice versa) is dropped from that specific report entirely.
+Identified during Part 2 analysis and documented (ADR 0003) as a
+known, accepted limitation rather than corrected within this
+project's scope -- a LEFT JOIN rewrite would resolve it, at the cost
+of NULL-handling complexity on whichever side is optional.
+
+2. No uniqueness constraint on (encounter_id, diagnosis_sequence).
+Nothing in the schema currently prevents two encounter_diagnoses
+rows for the same encounter from sharing the same
+diagnosis_sequence value. Not exercised as a real problem in this
+project's generated data (sequences are always assigned
+deterministically), but a genuine gap if this schema were extended
+for production use with less controlled input.
+
+3. No handling for a NULL date_of_birth. age_at_encounter is
+computed as TIMESTAMPDIFF(YEAR, p.date_of_birth, e.encounter_date);
+if a patient's birthdate were ever NULL, this would silently
+produce a NULL age_at_encounter rather than an error or a flagged
+default. Not triggered in this project's data, but worth flagging
+as unvalidated input.
