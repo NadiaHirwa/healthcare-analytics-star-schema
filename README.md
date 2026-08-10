@@ -50,24 +50,24 @@ make help
 ```
 Usage: make <target>
 
-  down-v        Stop containers and delete the data volume
-  down          Stop containers, keep the data volume
-  env           Create .env from .env.example if it doesn't exist yet
-  etl           Populate the star schema from the OLTP layer
   help          Show this help
-  load-all      Run the full pipeline in order: schema, volume, queries, star schema, ETL, parity checks
-  logs          Tail container logs
-  mysql-shell   Open an interactive MySQL client shell
-  oltp          Load the normalized OLTP schema + 4-row sample data
-  ps            Show container status
-  queries       Run the 4 business questions against the OLTP schema ("before")
-  reset         Wipe the data volume and start fresh containers
-  restart       Restart containers
-  shell         Open a bash shell inside the MySQL container
-  star          Create the star schema tables
-  test          Run parity checks: star schema vs OLTP source
+  env           Create .env from .env.example if it doesn't exist yet
   up            Start MySQL + Adminer containers
+  oltp          Load the normalized OLTP schema + 4-row sample data
   volume        Generate ~52,000 synthetic encounters on top of the sample data
+  queries       Run the 4 business questions against the OLTP schema ("before")
+  star          Create the star schema tables
+  etl           Populate the star schema from the OLTP layer
+  test          Run parity checks: star schema vs OLTP source
+  load-all      Run the full pipeline in order: schema, volume, queries, star schema, ETL, parity checks
+  mysql-shell   Open an interactive MySQL client shell
+  shell         Open a bash shell inside the MySQL container
+  ps            Show container status
+  logs          Tail container logs
+  restart       Restart containers
+  down          Stop containers, keep the data volume
+  down-v        Stop containers and delete the data volume
+  reset         Wipe the data volume and start fresh containers
 ```
 
 ### 1. Start the containers
