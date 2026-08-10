@@ -7,7 +7,7 @@ MYSQL_EXEC      := docker exec -i $(MYSQL_ENV) $(MYSQL_CONTAINER) mysql -u root 
 
 .DEFAULT_GOAL := help
 
-.PHONY: help env up oltp volume queries star etl test load-all \
+.PHONY: help env up oltp volume queries star etl test parity load-all \
         mysql-shell shell ps logs restart down down-v reset
 
 help: ## Show this help
@@ -62,3 +62,13 @@ down-v: ## Stop containers and delete the data volume
 	docker compose down -v
 
 reset: down-v up ## Wipe the data volume and start fresh containers
+
+test: ## Run parity checks: star schema vs OLTP source
+	$(MYSQL_EXEC) < tests/parity_checks.sql
+
+parity: ## Run all 4 rigorous parity tests (tests/parity/q*.sql)
+	@for f in tests/parity/*.sql; do \
+		echo ">> $$f"; \
+		$(MYSQL_EXEC) < $$f; \
+		echo ""; \
+	done
