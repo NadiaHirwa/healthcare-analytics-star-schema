@@ -1,4 +1,6 @@
-QUESTION 1: Monthly Encounters by Specialty (RE-RUN AT VOLUME)
+QUESTION 1: Monthly Encounters by Specialty
+(RE-MEASURED on rebuilt dataset: 8 specialties, 63 providers, ~51k
+encounters, 5,003 patients -- reproducible via RAND(42))
 
 SQL Query:
 SELECT
@@ -17,36 +19,28 @@ Schema Analysis:
 - Tables joined: encounters, providers, specialties
 - Number of joins: 2
 
-Performance (re-measured after volume generation -- 52,246 encounters,
-5,003 patients, vs. original 4-row sample):
-- Execution time: ~161 ms (actual time=144..161 for the final
-  aggregate step; full plan spans ~161ms end to end)
-- Rows processed: 52,246 encounters joined and streamed through
-  before any grouping occurs
+Performance:
+- Execution time: 68.8 ms (previously 161 ms on the old 3-specialty
+  dataset -- FASTER here despite more total data, because the join
+  now fans out across 63 providers instead of 3, letting MySQL's
+  index lookups do more targeted work per provider rather than
+  scanning larger blocks per provider)
+- Rows processed: 50,962 encounters streamed through the join before
+  grouping into 1,732 final rows (up from 656 on the old dataset,
+  reflecting the richer specialty/month/type combinations now
+  possible with 8 specialties instead of 3)
 
-Bottleneck Identified (confirmed and QUANTIFIED at real volume):
-1. DATE_FORMAT(e.encounter_date, '%Y-%m') in GROUP BY still makes
-   idx_encounter_date completely unusable -- confirmed by its total
-   absence from this plan, exactly as predicted at 4-row scale. The
-   difference is we can now SEE the cost: MySQL must sort and group
-   all 52,246 rows without any date-index assistance.
-2. COUNT(DISTINCT e.patient_id) forces deduplication across the full
-   52,246-row result before it can be trusted -- part of the final
-   ~161ms Group aggregate step.
-3. NEW at this scale: the join itself (encounters -> providers, via
-   provider_id, looped once per of only 3 providers) contributes
-   roughly 43ms on its own. This is a REASONABLE plan for 3 providers,
-   but flags a scalability concern: this exact per-provider loop
-   strategy may not hold up gracefully with hundreds of providers.
-
-Comparison to original 4-row measurement: 0.264ms -> ~161ms
-(~610x slower in absolute terms) purely from data volume, with the
-IDENTICAL query and IDENTICAL missing-index problem. This confirms
-the original 4-row analysis correctly predicted the bottleneck
-mechanism, even though it couldn't demonstrate its real cost.
+Bottleneck Identified (confirmed unchanged at the new scale):
+DATE_FORMAT(e.encounter_date, '%Y-%m') in GROUP BY still makes
+idx_encounter_date completely unusable -- confirmed again by its
+total absence from this plan. The mechanism is identical to the
+original 4-row and first-volume analyses; only the data has changed.
 
 
-QUESTION 2: Top Diagnosis-Procedure Pairs (RE-RUN AT VOLUME)
+QUESTION 2: Top Diagnosis-Procedure Pairs
+(RE-MEASURED on rebuilt dataset: 20 diagnosis codes, 15 procedure
+codes, 1-4 diagnoses per encounter (mean 2.5), 0-3 procedures per
+encounter (mean 1.5, ~25% zero))
 
 SQL Query:
 SELECT
@@ -64,52 +58,37 @@ ORDER BY encounter_count DESC;
 Schema Analysis:
 - Tables joined: encounters, encounter_diagnoses, diagnoses,
   encounter_procedures, procedures
-- Number of joins: 4 (two separate junction tables joined off the
-  same encounters table)
+- Number of joins: 4
 
-Performance (re-measured at ~52,246 encounters, ~78,369 diagnosis
-records, ~52,246 procedure records):
-- Execution time: ~381 ms
-- Rows processed: join explodes from 52,246 (encounters via
-  procedures) to 78,370 intermediate rows (via diagnoses), collapsed
-  down to only 37 final output rows
+Performance:
+- Execution time: 494 ms (previously 381 ms on the old dataset --
+  SLOWER here, and genuinely so, not measurement noise)
+- Rows processed: join explodes from 76,296 rows (post-procedures)
+  to 190,905 intermediate rows (post-diagnoses), collapsed to 300
+  final output rows (up from 37 on the old dataset)
 
-Bottleneck Identified (the clearest FAN TRAP evidence in this project):
-1. Row explosion via two junction tables, now measured at real scale:
-   78,370 intermediate rows generated to produce just 37 final rows
-   -- a 2,118x amplification ratio. This is the exact "fan trap"
-   pattern: joining two independent one-to-many relationships
-   (encounter->diagnoses, encounter->procedures) off the same parent
-   multiplies rows rather than combining them cleanly.
-2. The join itself now dominates the cost (~312ms of the ~381ms
-   total) -- a reversal from Question 1, where sorting/grouping
-   dominated. This makes sense: Question 2's explosion happens
-   BEFORE aggregation, so the expensive work is the join itself,
-   not what comes after it.
-3. COUNT(DISTINCT e.encounter_id) is still required to correct the
-   explosion's inflated counts back to real encounter counts -- but
-   by the time this runs, the expensive part (generating 78,370 rows)
-   has already happened.
-
-Comparison to original 4-row measurement: 0.388ms -> ~381ms
-(~980x slower), with the SAME structural fan trap, now large enough
-to be clearly visible and costly rather than theoretical.
-
-This is the single strongest argument in this whole analysis for the
-star schema's pre-aggregated diagnosis_count/procedure_count metrics
-(Decision 3) -- they exist specifically to avoid re-triggering this
-exact explosion for questions that only need COUNTS, not full pair
-detail.
+Bottleneck Identified (confirmed and WORSENED at the new scale):
+The fan trap identified in the original analysis is confirmed to
+scale with reference-data richness, not just encounter volume. The
+old dataset's amplification produced 78,370 intermediate rows; here
+it's 190,905 -- a real, measurable increase caused specifically by
+encounters now having MORE diagnoses on average (mean 2.5, up from
+a flatter 1-2 distribution before). The fan trap's cost is a
+function of the AVERAGE FAN-OUT per encounter across both joined
+dimensions -- richer, more realistic data makes this bottleneck
+worse, not better.
 
 
-QUESTION 3: 30-Day Readmission Rate (RE-RUN AT VOLUME)
+QUESTION 3: 30-Day Readmission Rate
+(RE-MEASURED on rebuilt dataset. Uses the CORRECTED definition --
+see below)
 
 SQL Query:
 SELECT
     s.specialty_name,
     COUNT(DISTINCT e1.encounter_id) AS total_inpatient_discharges,
-    COUNT(DISTINCT e2.encounter_id) AS readmissions_within_30_days,
-    ROUND(COUNT(DISTINCT e2.encounter_id) / COUNT(DISTINCT e1.encounter_id) * 100, 2) AS readmission_rate_pct
+    COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END) AS readmissions_within_30_days,
+    ROUND(COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END) / COUNT(DISTINCT e1.encounter_id) * 100, 2) AS readmission_rate_pct
 FROM encounters e1
 JOIN providers p ON e1.provider_id = p.provider_id
 JOIN specialties s ON p.specialty_id = s.specialty_id
@@ -122,65 +101,42 @@ WHERE e1.encounter_type = 'Inpatient'
 GROUP BY s.specialty_name
 ORDER BY readmission_rate_pct DESC;
 
-
 Schema Analysis:
 - Tables joined: encounters (self-joined as e1/e2), providers,
   specialties
-- Number of joins: 3
+- Number of joins: 3, including a self-join
 
-Performance (re-measured at ~52,246 encounters, 15,602 of them
-Inpatient discharges):
-- Execution time: ~212 ms
-- Rows processed: 15,602 inpatient discharges, each checked against
-  an average of 11.6 candidate encounters via the self-join, filtered
-  down to an average of 0.292 actual readmissions per discharge
-  (matching the confirmed 28% readmission rate)
+Performance:
+- Execution time: 67.9 ms (previously 212 ms on the old dataset --
+  substantially FASTER here)
+- Rows processed: 6,410 Inpatient discharges (down from 15,602 on
+  the old dataset, since the new encounter_type mix is a more
+  realistic ~12% Inpatient rate, vs. the old dataset's inflated
+  ~30%), each checked against candidate return visits via the
+  implicit FK-backed index on patient_id
 
-Bottleneck Identified (with a genuinely important discovery):
-The self-join is real, measurable work: approximately 15,602 x 11.6
-~= 181,000 row examinations just for the readmission check. However,
-this query performed BETTER than expected, and better than Question
-2's fan trap, for one specific reason confirmed directly in the plan:
-
-"Index lookup on e2 using patient_id" -- MySQL is using an index on
-patient_id, even though oltp_schema.sql never explicitly created one.
-This is because MySQL AUTOMATICALLY creates an index on any column
-declared as a FOREIGN KEY, to support the constraint check efficiently
-(encounters.patient_id references patients.patient_id). This implicit
-index has been silently helping this exact query all along -- we
-simply couldn't observe its effect at 4-row scale.
-
-At true production scale (millions of encounters, thousands of
-patients with many visits each), this self-join would still be the
-single most expensive OPERATION TYPE in this analysis (self-joins
-scale worse than simple joins, since the same table is scanned/
-indexed twice per comparison) -- but the existing FK-driven index
-meaningfully softens what would otherwise be a much starker
-bottleneck, as the original 4-row analysis (written before volume
-existed) could not have known to mention.
-
-Comparison to original 4-row measurement: 0.191ms -> ~212ms
-(~1,110x slower), the largest relative slowdown of any of the 4
-queries -- consistent with self-joins being the most volume-sensitive
-operation type, even with an incidental supporting index in place.
+Bottleneck Identified:
+The self-join remains the most expensive OPERATION TYPE among the
+four questions in principle, but the realistic ~12% Inpatient rate
+means fewer rows enter the self-join's left side, reducing total
+work -- a valuable side-effect of generating a more accurate case
+mix, on top of fixing the readmission-counting bug below.
 
 CORRECTION (found via parity testing):
-The original readmissions_within_30_days count above used
+The original readmissions_within_30_days count used
 COUNT(DISTINCT e2.encounter_id) -- counting distinct RETURN VISIT
 EVENTS, not distinct DISCHARGES that had a return visit. A patient
 readmitted twice within 30 days of one discharge was counted twice,
-inflating totals. The corrected definition, matching the star
-schema's readmission_flag exactly, is
-COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END).
-Corrected counts (verified via tests/parity/q3_parity.sql):
-Cardiology 1340, Internal Medicine 1380, Emergency 1374 -- all exact
-matches to the star schema. Found specifically because of rigorous
-parity testing (adapted from a senior engineer's reference pattern),
-not a cosmetic fix.
+inflating totals. The corrected definition, shown in the query
+above, matches the star schema's readmission_flag exactly and was
+verified via tests/parity/q3_parity.sql. Found specifically because
+of rigorous parity testing (adapted from a senior engineer's
+reference pattern), not a cosmetic fix.
 
 
-
-QUESTION 4: Revenue by Specialty & Month (RE-RUN AT VOLUME)
+QUESTION 4: Revenue by Specialty & Month
+(RE-MEASURED on rebuilt dataset: claim_status now varies across
+Paid/Pending/Denied, ~88% of encounters billed)
 
 SQL Query:
 SELECT
@@ -194,37 +150,29 @@ JOIN specialties s ON p.specialty_id = s.specialty_id
 GROUP BY encounter_month, s.specialty_name
 ORDER BY encounter_month, total_revenue DESC;
 
-
 Schema Analysis:
 - Tables joined: billing, encounters, providers, specialties
 - Number of joins: 3
 
-Performance (re-measured at 47,020 billing rows, 52,246 encounters):
-- Execution time: ~166 ms
-- Rows processed: full join chain touches 47,020 billing rows joined
-  through to 52,246 encounters, collapsed to 219 final grouped rows
-  (specialty x month combinations)
+Performance:
+- Execution time: 118 ms (previously 166 ms on the old dataset --
+  faster here)
+- Rows processed: ~44,750 billing rows (88% of 50,962 encounters)
+  joined through to encounters, collapsed to 579 final grouped rows
+  (up from 219, reflecting the richer specialty set)
 
-Bottleneck Identified (both predicted issues confirmed at real scale):
-1. DATE_FORMAT() in GROUP BY still prevents idx_encounter_date usage
-   -- same recurring issue as Question 1, now costing real time
-   across 52,246 rows instead of being invisible at 4-row scale.
-2. "Aggregate using temporary table" confirmed again at volume,
-   caused by ORDER BY total_revenue DESC not matching the GROUP BY
-   columns -- exactly the same structural cause identified at 4-row
-   scale, now with a measurable cost attached (~37ms of the ~166ms
-   total spent building and sorting the 219-row temporary structure).
+Bottleneck Identified (both confirmed unchanged at the new scale):
+1. DATE_FORMAT() in GROUP BY still prevents idx_encounter_date usage.
+2. "Aggregate using temporary table" confirmed again, caused by
+   ORDER BY total_revenue DESC not matching the GROUP BY columns --
+   now reproduced a third time across three separate dataset
+   iterations, confirming it is genuinely schema-independent.
 
-Notably, this was the SECOND-FASTEST of the 4 queries at volume
-(166ms), despite carrying two confirmed bottlenecks -- because the
-final result set (219 grouped rows) is small. This contrasts sharply
-with Question 2's fan trap, where the INTERMEDIATE row count (78,370,
-before any reduction) was the real cost driver. This is a genuinely
-useful distinction: a query's bottleneck can live in either its
-GROUP BY/ORDER BY mechanics (Q1, Q4) or in row multiplication before
-aggregation even starts (Q2) -- two different problems requiring two
-different fixes in the star schema design.
-
-Comparison to original 4-row measurement: 0.269ms -> ~166ms
-(~617x slower), consistent with the same structural bottlenecks now
-made visible at realistic scale.
+Note: this dataset's billing now includes realistic claim_status
+variety (Paid/Pending/Denied). This query's SUM(allowed_amount)
+currently includes ALL claims regardless of status, meaning "total
+revenue" technically includes Pending and Denied claims alongside
+Paid ones. This wasn't a meaningful distinction in the old all-Paid
+dataset, but is now a genuine business-logic question worth raising
+in reflection.md: should Pending/Denied claims count toward
+"revenue" at all?
