@@ -8,7 +8,7 @@ MYSQL_EXEC      := docker exec -i $(MYSQL_ENV) $(MYSQL_CONTAINER) mysql -u root 
 .DEFAULT_GOAL := help
 
 .PHONY: help env up oltp volume queries star etl test parity load-all \
-        mysql-shell shell ps logs restart down down-v reset
+        mysql-shell shell ps logs restart down down-v reset star-queries
 
 help: ## Show this help
 	@echo "Usage: make <target>"
@@ -69,3 +69,6 @@ parity: ## Run all 4 rigorous parity tests (tests/parity/q*.sql)
 		$(MYSQL_EXEC) < $$f; \
 		echo ""; \
 	done
+
+star-queries: ## Run the 4 star schema queries, timed in ms, saved to output/sq1.txt..sq4.txt
+	@bash scripts/run_star_queries.sh
