@@ -95,10 +95,19 @@ This runs `oltp` → `volume` → `queries` → `star` → `etl` → `test` in s
 so you can run them individually, e.g. `make etl` to just re-run the ETL, or
 `make test` to just re-check parity.
 
-`make queries` (or `make load-all`) also writes each business question's
-`EXPLAIN ANALYZE` plan to its own file — `output/q1.txt` through `output/q4.txt`
-— for the OLTP "before" numbers. `output/` is git-ignored since it's
-regenerated on every run.
+`make queries` (or `make load-all`) runs [`scripts/run_queries.sh`](scripts/run_queries.sh),
+which executes each of the 4 business questions individually, times each one
+in milliseconds, and writes its `EXPLAIN ANALYZE` plan to its own file —
+`output/q1.txt` through `output/q4.txt` — for the OLTP "before" numbers:
+
+```
+Q1:   489 ms  ->  output/q1.txt
+Q2:  1059 ms  ->  output/q2.txt
+Q3:   714 ms  ->  output/q3.txt
+Q4:   539 ms  ->  output/q4.txt
+```
+
+`output/` is git-ignored since it's regenerated on every run.
 
 ### 3. Explore interactively
 

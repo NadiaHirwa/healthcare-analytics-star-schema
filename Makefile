@@ -4,7 +4,6 @@ export
 MYSQL_CONTAINER := healthcare_analytics_db
 MYSQL_ENV       := -e MYSQL_PWD=$(MYSQL_ROOT_PASSWORD)
 MYSQL_EXEC      := docker exec -i $(MYSQL_ENV) $(MYSQL_CONTAINER) mysql -u root $(MYSQL_DATABASE)
-OUTPUT_DIR      := output
 
 .DEFAULT_GOAL := help
 
@@ -28,9 +27,8 @@ oltp: ## Load the normalized OLTP schema + 4-row sample data
 volume: ## Generate ~52,000 synthetic encounters on top of the sample data
 	$(MYSQL_EXEC) < sql/generate_volume.sql
 
-queries: ## Run the 4 business questions against the OLTP schema, saving each to output/q1.txt..q4.txt
-	@mkdir -p $(OUTPUT_DIR)
-	$(MYSQL_EXEC) < sql/query_analysis_queries.sql | awk -v dir=$(OUTPUT_DIR) '/^EXPLAIN$$/ { n++; close(f); f = dir "/q" n ".txt"; next } f { print > f }'
+queries: ## Run the 4 business questions against the OLTP schema, timed in ms, saved to output/q1.txt..q4.txt
+	@bash scripts/run_queries.sh
 
 star: ## Create the star schema tables
 	$(MYSQL_EXEC) < sql/star_schema.sql
