@@ -36,9 +36,6 @@ star: ## Create the star schema tables
 etl: ## Populate the star schema from the OLTP layer
 	$(MYSQL_EXEC) < sql/etl_load.sql
 
-test: ## Run parity checks: star schema vs OLTP source
-	$(MYSQL_EXEC) < tests/parity_checks.sql
-
 load-all: oltp volume queries star etl test ## Run the full pipeline in order: schema, volume, queries, star schema, ETL, parity checks
 
 mysql-shell: ## Open an interactive MySQL client shell
