@@ -24,7 +24,7 @@ ORDER BY encounter_month, s.specialty_name, e.encounter_type;
 
 -- Question 2: Top Diagnosis-Procedure Pairs
 -- Business need: most common diagnosis+procedure combinations,
--- showing ICD code, CPT code, and how many encounters had that pair.
+-- showing ICD code, CPT code, and how many encounters had that pair.COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END) AS readmissions_within_30_days,
 --
 -- Join chain: encounters -> encounter_diagnoses -> diagnoses
 --                        -> encounter_procedures -> procedures
@@ -55,7 +55,7 @@ EXPLAIN ANALYZE
 SELECT
     s.specialty_name,
     COUNT(DISTINCT e1.encounter_id) AS total_inpatient_discharges,
-    COUNT(DISTINCT e2.encounter_id) AS readmissions_within_30_days,
+    COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END) AS readmissions_within_30_days,
     ROUND(COUNT(DISTINCT e2.encounter_id) / COUNT(DISTINCT e1.encounter_id) * 100, 2) AS readmission_rate_pct
 FROM encounters e1
 JOIN providers p ON e1.provider_id = p.provider_id

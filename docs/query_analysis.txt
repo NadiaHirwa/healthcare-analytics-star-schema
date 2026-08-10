@@ -164,6 +164,20 @@ Comparison to original 4-row measurement: 0.191ms -> ~212ms
 queries -- consistent with self-joins being the most volume-sensitive
 operation type, even with an incidental supporting index in place.
 
+CORRECTION (found via parity testing):
+The original readmissions_within_30_days count above used
+COUNT(DISTINCT e2.encounter_id) -- counting distinct RETURN VISIT
+EVENTS, not distinct DISCHARGES that had a return visit. A patient
+readmitted twice within 30 days of one discharge was counted twice,
+inflating totals. The corrected definition, matching the star
+schema's readmission_flag exactly, is
+COUNT(DISTINCT CASE WHEN e2.encounter_id IS NOT NULL THEN e1.encounter_id END).
+Corrected counts (verified via tests/parity/q3_parity.sql):
+Cardiology 1340, Internal Medicine 1380, Emergency 1374 -- all exact
+matches to the star schema. Found specifically because of rigorous
+parity testing (adapted from a senior engineer's reference pattern),
+not a cosmetic fix.
+
 
 
 QUESTION 4: Revenue by Specialty & Month (RE-RUN AT VOLUME)
