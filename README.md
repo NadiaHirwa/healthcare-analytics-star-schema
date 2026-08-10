@@ -99,3 +99,34 @@ docker exec -i healthcare_analytics_db mysql -u root -p healthcare_analytics < s
 | [`tests/parity/`](tests/parity/) | Rigorous 3-assertion-per-query correctness tests, including the one that caught a real bug |
 
 ## Layout
+
+```
+sql/       both schemas, the ETL, and the four business questions as runnable SQL
+docs/      analysis, design decisions, reflection, architecture, ERDs, ADRs
+tests/     parity_checks.sql (quick) and parity/ (rigorous, per-query)
+scripts/   run_queries.sh, run_star_queries.sh — time each query, save EXPLAIN ANALYZE plans
+output/    generated timings and plans (gitignored, regenerated on each run)
+Makefile   orchestrates the full pipeline (see docs/adr/0006)
+```
+
+## Notes on the data
+
+Volume generation is fully reproducible (`SELECT RAND(42)` seeds the
+session) and was rebuilt once during development after comparing against a
+senior engineer's reference implementation and finding real gaps: too few
+specialties/providers to meaningfully test `GROUP BY` (3 of each,
+expanded to 8/63), no zero-procedure encounters at volume (added, now
+~25% of generated encounters), and no claim status variety (added:
+Paid/Pending/Denied instead of always Paid).
+
+Two real bugs were found and fixed during this process, documented rather
+than silently corrected: an initial `readmission_flag`/Question 3
+calculation that double-counted return visits instead of discharges, and
+a data-generation bug where `RAND()` used inside a JOIN condition let
+MySQL re-evaluate it per candidate row pair rather than per output row,
+producing duplicate keys. Both are detailed in `sql/generate_volume.sql`
+comments and `docs/adr/`.
+
+MySQL 8.0 is used, kept intentionally rather than migrating to PostgreSQL,
+per direct guidance received during the project. See `docs/adr/0004` and
+`docs/adr/0006` for the reasoning on what was and wasn't automated.
