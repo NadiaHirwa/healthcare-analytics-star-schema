@@ -38,27 +38,127 @@ them fit together inside the Docker container.
 
 ## Running it
 
-MySQL 8.0, via Docker Compose — no separate build tool required.
+The whole project runs in Docker: MySQL 8.0 plus [Adminer](https://www.adminer.org/)
+(a lightweight web DB client), via Docker Compose. A `Makefile` wraps the
+Docker/MySQL commands so the workflow below is the only thing you need to
+remember — no local MySQL install or separate build tool required.
+
+```bash
+make help
+```
+
+```
+Usage: make <target>
+
+  down-v        Stop containers and delete the data volume
+  down          Stop containers, keep the data volume
+  env           Create .env from .env.example if it doesn't exist yet
+  etl           Populate the star schema from the OLTP layer
+  help          Show this help
+  load-all      Run the full pipeline in order: schema, volume, queries, star schema, ETL, parity checks
+  logs          Tail container logs
+  mysql-shell   Open an interactive MySQL client shell
+  oltp          Load the normalized OLTP schema + 4-row sample data
+  ps            Show container status
+  queries       Run the 4 business questions against the OLTP schema ("before")
+  reset         Wipe the data volume and start fresh containers
+  restart       Restart containers
+  shell         Open a bash shell inside the MySQL container
+  star          Create the star schema tables
+  test          Run parity checks: star schema vs OLTP source
+  up            Start MySQL + Adminer containers
+  volume        Generate ~52,000 synthetic encounters on top of the sample data
+```
+
+### 1. Start the containers
+
+```bash
+make up
+```
+
+Creates `.env` from `.env.example` on first run (edit it to set your own
+passwords), then starts:
+- `healthcare_analytics_db` — MySQL 8.0, reachable at `127.0.0.1:3307` (any
+  client, e.g. MySQL Workbench, can connect here too)
+- `healthcare_analytics_adminer` — a web DB client, at http://localhost:8080
+
+### 2. Load the schema and data
+
+Run the whole pipeline, in the order it depends on:
+
+```bash
+make load-all
+```
+
+This runs `oltp` → `volume` → `queries` → `star` → `etl` → `test` in sequence
+— see `make help` for what each step does. Each step is also its own target,
+so you can run them individually, e.g. `make etl` to just re-run the ETL, or
+`make test` to just re-check parity.
+
+### 3. Explore interactively
+
+```bash
+make mysql-shell
+```
+
+Opens an interactive MySQL client shell. Run ad-hoc queries, or load a file:
+
+```sql
+source /workspace/sql/star_schema.sql;
+```
+
+Exit the shell:
+
+```sql
+exit;
+```
+
+(`quit;` or `\q` also work.) `docs/star_schema_queries.txt` has the four
+questions rewritten for the star schema, "after" — run individually with
+`EXPLAIN ANALYZE` from this shell.
+
+For a plain OS shell inside the container instead, use `make shell` — it
+drops you into `bash`; leave it the same way, with `exit`.
+
+### 4. Browse the database in Adminer
+
+Go to http://localhost:8080 and log in with the credentials from `.env`:
+
+| Field | Value |
+|---|---|
+| System | MySQL |
+| Server | mysql |
+| Username | `MYSQL_USER` (or `root`) |
+| Password | `MYSQL_PASSWORD` (or `MYSQL_ROOT_PASSWORD`) |
+| Database | `MYSQL_DATABASE` (`healthcare_analytics`) |
+
+### 5. Stop everything
+
+```bash
+make down       # stop containers, keep the data volume
+make down-v     # stop containers and delete the data volume
+make reset      # down-v + up in one step, for a clean re-run of make load-all
+```
+
+### Without Make
+
+Everything above is a thin wrapper around Docker Compose and the MySQL
+client, in case `make` isn't available:
 
 ```bash
 cp .env.example .env
 docker compose up -d
+docker exec -i healthcare_analytics_db mysql -u root -p healthcare_analytics < sql/oltp_schema.sql
+# ...repeat for generate_volume.sql, query_analysis_queries.sql, star_schema.sql,
+# etl_load.sql, and tests/parity_checks.sql, in that order
+docker exec -it healthcare_analytics_db mysql -u root -p healthcare_analytics   # interactive shell, exit with exit;
+docker compose down
 ```
 
-Connect (MySQL Workbench or any client) to `127.0.0.1:3307`, then run these
-files in order:
-
-```bash
-sql/oltp_schema.sql        # normalized source schema + 4-row sample data
-sql/generate_volume.sql    # adds ~52,000 realistic encounters on top
-sql/query_analysis_queries.sql   # the four questions, "before"
-sql/star_schema.sql        # dimensional model DDL
-sql/etl_load.sql           # populates the star schema from OLTP
-tests/parity_checks.sql    # verifies the two schemas agree exactly
-```
-
-`docs/star_schema_queries.txt` has the four questions rewritten for the star
-schema, "after" — run individually with `EXPLAIN ANALYZE` in Workbench.
+> **Windows PowerShell** users running the raw Docker commands (not `make`,
+> which already handles this): `<` redirection doesn't work the same way —
+> use `Get-Content sql\oltp_schema.sql | docker exec -i healthcare_analytics_db mysql -u root -p healthcare_analytics`
+> instead, once per file.
 
 ## Deliverables
 
