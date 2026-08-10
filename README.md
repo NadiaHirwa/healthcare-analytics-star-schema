@@ -95,6 +95,11 @@ This runs `oltp` → `volume` → `queries` → `star` → `etl` → `test` in s
 so you can run them individually, e.g. `make etl` to just re-run the ETL, or
 `make test` to just re-check parity.
 
+`make queries` (or `make load-all`) also writes each business question's
+`EXPLAIN ANALYZE` plan to its own file — `output/q1.txt` through `output/q4.txt`
+— for the OLTP "before" numbers. `output/` is git-ignored since it's
+regenerated on every run.
+
 ### 3. Explore interactively
 
 ```bash

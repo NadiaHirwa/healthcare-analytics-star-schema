@@ -2,7 +2,9 @@
 export
 
 MYSQL_CONTAINER := healthcare_analytics_db
-MYSQL_EXEC      := docker exec -i $(MYSQL_CONTAINER) mysql -u root -p$(MYSQL_ROOT_PASSWORD) $(MYSQL_DATABASE)
+MYSQL_ENV       := -e MYSQL_PWD=$(MYSQL_ROOT_PASSWORD)
+MYSQL_EXEC      := docker exec -i $(MYSQL_ENV) $(MYSQL_CONTAINER) mysql -u root $(MYSQL_DATABASE)
+OUTPUT_DIR      := output
 
 .DEFAULT_GOAL := help
 
@@ -26,8 +28,9 @@ oltp: ## Load the normalized OLTP schema + 4-row sample data
 volume: ## Generate ~52,000 synthetic encounters on top of the sample data
 	$(MYSQL_EXEC) < sql/generate_volume.sql
 
-queries: ## Run the 4 business questions against the OLTP schema ("before")
-	$(MYSQL_EXEC) < sql/query_analysis_queries.sql
+queries: ## Run the 4 business questions against the OLTP schema, saving each to output/q1.txt..q4.txt
+	@mkdir -p $(OUTPUT_DIR)
+	$(MYSQL_EXEC) < sql/query_analysis_queries.sql | awk -v dir=$(OUTPUT_DIR) '/^EXPLAIN$$/ { n++; close(f); f = dir "/q" n ".txt"; next } f { print > f }'
 
 star: ## Create the star schema tables
 	$(MYSQL_EXEC) < sql/star_schema.sql
@@ -41,7 +44,7 @@ test: ## Run parity checks: star schema vs OLTP source
 load-all: oltp volume queries star etl test ## Run the full pipeline in order: schema, volume, queries, star schema, ETL, parity checks
 
 mysql-shell: ## Open an interactive MySQL client shell
-	docker exec -it $(MYSQL_CONTAINER) mysql -u root -p$(MYSQL_ROOT_PASSWORD) $(MYSQL_DATABASE)
+	docker exec -it $(MYSQL_ENV) $(MYSQL_CONTAINER) mysql -u root $(MYSQL_DATABASE)
 
 shell: ## Open a bash shell inside the MySQL container
 	docker exec -it $(MYSQL_CONTAINER) bash

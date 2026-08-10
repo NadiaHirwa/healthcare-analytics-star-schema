@@ -2,3 +2,6 @@
 .DS_Store
 .vscode/
 .env
+
+# generated query output (make queries)
+output/
