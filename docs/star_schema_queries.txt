@@ -3,6 +3,20 @@ QUESTION 1: Monthly Encounters by Specialty — Star Schema Rewrite
 
 Execution time: 75.2 ms (vs. 68.8 ms OLTP) -- marginally SLOWER, ~9%.
 
+SQL Query:
+SELECT STRAIGHT_JOIN
+    dd.year,
+    dd.month,
+    ds.specialty_name,
+    fe.encounter_type,
+    COUNT(*) AS total_encounters,
+    COUNT(DISTINCT fe.patient_key) AS unique_patients
+FROM fact_encounters fe
+JOIN dim_date dd ON fe.admit_date_key = dd.date_key
+JOIN dim_specialty ds ON fe.specialty_key = ds.specialty_key
+GROUP BY dd.year, dd.month, ds.specialty_name, fe.encounter_type
+ORDER BY dd.year, dd.month, ds.specialty_name, fe.encounter_type;
+
 This required a THIRD round of iteration, honestly documented:
 
 Round 1 (original 3-specialty dataset): 102ms vs 161ms OLTP -- 1.6x
@@ -172,4 +186,5 @@ Without the STRAIGHT_JOIN fix, this query would have suffered the
 SAME Cartesian dim_date x dim_specialty join problem identified in
 Question 1 (17,704 combinations at this dataset's specialty count,
 up from 6,636 on the old dataset) -- applying the fix here
-proactively, rather than discovering the
+proactively, rather than discovering the regression independently,
+was a direct, deliberate reuse of Question 1's finding.
