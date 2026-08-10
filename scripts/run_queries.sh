@@ -35,11 +35,18 @@ for i in 1 2 3 4; do
     continue
   fi
 
+  plan_file="$TMP_DIR/plan$i.txt"
   start_ms=$(date +%s%3N)
   docker exec -i -e MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$CONTAINER" \
     mysql -u root --raw "$DATABASE" < "$query_file" \
-    | tail -n +2 > "$OUTPUT_DIR/q$i.txt"
+    | tail -n +2 > "$plan_file"
   end_ms=$(date +%s%3N)
+  elapsed_ms=$((end_ms - start_ms))
 
-  printf 'Q%d: %5d ms  ->  %s/q%d.txt\n' "$i" "$((end_ms - start_ms))" "$OUTPUT_DIR" "$i"
+  {
+    printf 'Q%d: %d ms\n\n' "$i" "$elapsed_ms"
+    cat "$plan_file"
+  } > "$OUTPUT_DIR/q$i.txt"
+
+  printf 'Q%d: %5d ms  ->  %s/q%d.txt\n' "$i" "$elapsed_ms" "$OUTPUT_DIR" "$i"
 done

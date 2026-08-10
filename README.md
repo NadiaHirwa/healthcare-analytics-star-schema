@@ -97,16 +97,20 @@ so you can run them individually, e.g. `make etl` to just re-run the ETL, or
 
 `make queries` (or `make load-all`) runs [`scripts/run_queries.sh`](scripts/run_queries.sh),
 which executes each of the 4 business questions individually, times each one
-in milliseconds, and writes its `EXPLAIN ANALYZE` plan to its own file —
-`output/q1.txt` through `output/q4.txt` — for the OLTP "before" numbers:
+in milliseconds, and writes its timing plus its `EXPLAIN ANALYZE` plan to its
+own file — `output/q1.txt` through `output/q4.txt` — for the OLTP "before"
+numbers:
 
 ```
-Q1:   489 ms  ->  output/q1.txt
-Q2:  1059 ms  ->  output/q2.txt
-Q3:   714 ms  ->  output/q3.txt
-Q4:   539 ms  ->  output/q4.txt
+$ cat output/q1.txt
+Q1: 362 ms
+
+-> Group aggregate: count(0), count(distinct encounters.patient_id)  (actual time=86.8..106 rows=656 loops=1)
+    -> Sort: encounter_month, s.specialty_name, e.encounter_type  (actual time=86.7..89.9 rows=52322 loops=1)
+    ...
 ```
 
+The same timings are also printed to the terminal as the script runs.
 `output/` is git-ignored since it's regenerated on every run.
 
 ### 3. Explore interactively
