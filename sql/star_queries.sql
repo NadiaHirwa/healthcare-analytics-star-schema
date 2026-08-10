@@ -15,7 +15,7 @@ USE healthcare_analytics;
 
 -- Question 1:
 EXPLAIN ANALYZE
-SELECT
+SELECT STRAIGHT_JOIN
     dd.year,
     dd.month,
     ds.specialty_name,
@@ -57,7 +57,7 @@ ORDER BY readmission_rate_pct DESC;
 
 -- Question 4:
 EXPLAIN ANALYZE
-SELECT
+SELECT STRAIGHT_JOIN
     dd.year,
     dd.month,
     ds.specialty_name,
