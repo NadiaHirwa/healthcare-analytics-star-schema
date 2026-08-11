@@ -76,14 +76,13 @@ ORDER BY readmission_rate_pct DESC;
 --
 -- Join chain: billing -> encounters -> providers -> specialties
 
-EXPLAIN ANALYZE
 SELECT
     DATE_FORMAT(e.encounter_date, '%Y-%m') AS encounter_month,
     s.specialty_name,
-    SUM(b.allowed_amount) AS total_revenue
-FROM billing b
-JOIN encounters e ON b.encounter_id = e.encounter_id
+    COALESCE(SUM(b.allowed_amount), 0) AS total_revenue
+FROM encounters e
 JOIN providers p ON e.provider_id = p.provider_id
 JOIN specialties s ON p.specialty_id = s.specialty_id
+LEFT JOIN billing b ON b.encounter_id = e.encounter_id
 GROUP BY encounter_month, s.specialty_name
 ORDER BY encounter_month, total_revenue DESC;

@@ -1,6 +1,14 @@
 -- ============================================================
 -- Q4 Parity Test — revenue by specialty and month.
 -- Variable-first pattern (see q1_parity.sql comment for why).
+--
+-- CORRECTED: the original OLTP query used INNER JOIN billing,
+-- which silently omitted any (month, specialty) combination where
+-- every encounter happened to be unbilled -- confirmed to occur
+-- for Pediatrics in January 2025 (star schema correctly showed
+-- $0 revenue; OLTP produced no row at all). Fixed to start from
+-- encounters and LEFT JOIN billing with COALESCE, matching the
+-- star schema's behavior of surfacing zero-revenue groups.
 -- ============================================================
 
 USE healthcare_analytics;
@@ -12,11 +20,11 @@ CREATE TEMPORARY TABLE _q4_oltp AS
 SELECT
     DATE_FORMAT(e.encounter_date, '%Y-%m') AS encounter_month,
     s.specialty_name,
-    SUM(b.allowed_amount) AS total_revenue
-FROM billing b
-JOIN encounters e ON b.encounter_id = e.encounter_id
+    COALESCE(SUM(b.allowed_amount), 0) AS total_revenue
+FROM encounters e
 JOIN providers p ON e.provider_id = p.provider_id
 JOIN specialties s ON p.specialty_id = s.specialty_id
+LEFT JOIN billing b ON b.encounter_id = e.encounter_id
 GROUP BY encounter_month, s.specialty_name;
 
 CREATE TEMPORARY TABLE _q4_star AS
