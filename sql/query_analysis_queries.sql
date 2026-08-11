@@ -76,6 +76,7 @@ ORDER BY readmission_rate_pct DESC;
 --
 -- Join chain: billing -> encounters -> providers -> specialties
 
+EXPLAIN ANALYZE
 SELECT
     DATE_FORMAT(e.encounter_date, '%Y-%m') AS encounter_month,
     s.specialty_name,
