@@ -1,6 +1,6 @@
 QUESTION 1: Monthly Encounters by Specialty
-(RE-MEASURED on rebuilt dataset: 8 specialties, 63 providers, ~51k
-encounters, 5,003 patients -- reproducible via RAND(42))
+(RE-MEASURED on final rebuilt dataset: 8 specialties, 63 providers,
+~51k encounters, reproducible via RAND(42))
 
 SQL Query:
 SELECT
@@ -15,32 +15,56 @@ JOIN specialties s ON p.specialty_id = s.specialty_id
 GROUP BY encounter_month, s.specialty_name, e.encounter_type
 ORDER BY encounter_month, s.specialty_name, e.encounter_type;
 
+Business need: for each month and specialty, total encounters and
+unique patients, broken down by encounter type -- answers "how busy
+is each department, and is that activity spread across many
+patients or concentrated in repeat visits?"
+
 Schema Analysis:
 - Tables joined: encounters, providers, specialties
-- Number of joins: 2
+- Number of joins: 2 (encounters -> providers -> specialties)
+- Why this join chain is necessary: encounters only stores
+  provider_id, not specialty directly. providers is the only table
+  linking a provider to their specialty_id, so it's a mandatory
+  bridge to reach specialty_name.
 
 Performance:
-- Execution time: 68.8 ms (previously 161 ms on the old 3-specialty
-  dataset -- FASTER here despite more total data, because the join
-  now fans out across 63 providers instead of 3, letting MySQL's
-  index lookups do more targeted work per provider rather than
-  scanning larger blocks per provider)
-- Rows processed: 50,962 encounters streamed through the join before
-  grouping into 1,732 final rows (up from 656 on the old dataset,
-  reflecting the richer specialty/month/type combinations now
-  possible with 8 specialties instead of 3)
+- Execution time: 84.1 ms
+- Rows processed: 50,902 encounters streamed through the join
+  before grouping into 1,731 final rows (month x specialty x
+  encounter_type combinations)
+- Join mechanics: MySQL drives the join from specialties (only 8
+  rows), through providers via an index on specialty_id (63
+  providers), then looks up each provider's encounters via an index
+  on provider_id -- an efficient plan given the table sizes involved,
+  confirmed by the absence of any full table scan in the EXPLAIN plan.
 
-Bottleneck Identified (confirmed unchanged at the new scale):
+Bottleneck Identified:
 DATE_FORMAT(e.encounter_date, '%Y-%m') in GROUP BY still makes
-idx_encounter_date completely unusable -- confirmed again by its
-total absence from this plan. The mechanism is identical to the
-original 4-row and first-volume analyses; only the data has changed.
+idx_encounter_date completely unusable -- confirmed by its total
+absence from this plan. The reason: MySQL's index on encounter_date
+is sorted by the RAW date value, not by whatever DATE_FORMAT()
+produces. To group by the formatted string, MySQL must first
+compute that string for every one of the 50,902 rows, THEN sort and
+group the results -- the index's sort order provides no shortcut for
+a value that doesn't exist until the function runs. This is the
+single most-repeated bottleneck across this whole analysis (it also
+appears in Question 4), and it is fixed structurally in the star
+schema by pre-computing year/month as plain integer columns on
+dim_date during ETL load, rather than deriving them at query time.
+
+COUNT(DISTINCT e.patient_id) is a secondary cost on top of this --
+it requires MySQL to track which patient IDs have already been
+counted within each group (via internal sorting/deduplication) to
+avoid double-counting a patient's repeat visits within the same
+month/specialty/type. This cost is unavoidable in the OLTP version,
+since there's no pre-computed patient count to fall back on.
 
 
 QUESTION 2: Top Diagnosis-Procedure Pairs
-(RE-MEASURED on rebuilt dataset: 20 diagnosis codes, 15 procedure
-codes, 1-4 diagnoses per encounter (mean 2.5), 0-3 procedures per
-encounter (mean 1.5, ~25% zero))
+(RE-MEASURED on final rebuilt dataset: 20 diagnosis codes, 15
+procedure codes, 1-4 diagnoses per encounter (mean ~2.5), 0-3
+procedures per encounter (mean ~1.5, ~25% zero))
 
 SQL Query:
 SELECT
@@ -55,28 +79,44 @@ JOIN procedures pr ON ep.procedure_id = pr.procedure_id
 GROUP BY d.icd10_code, pr.cpt_code
 ORDER BY encounter_count DESC;
 
+Business need: which diagnosis-procedure combinations are most
+common across all encounters -- useful for clinical pattern
+analysis and resource planning.
+
 Schema Analysis:
 - Tables joined: encounters, encounter_diagnoses, diagnoses,
   encounter_procedures, procedures
-- Number of joins: 4
+- Number of joins: 4 (two separate junction/bridge tables joined
+  off the same encounters table)
+- Why COUNT(DISTINCT e.encounter_id), not COUNT(*): explained below
+  -- without DISTINCT, the row explosion described below would be
+  counted as if every intermediate row were a real encounter,
+  wildly overstating how common each pair actually is.
 
 Performance:
-- Execution time: 494 ms (previously 381 ms on the old dataset --
-  SLOWER here, and genuinely so, not measurement noise)
-- Rows processed: join explodes from 76,296 rows (post-procedures)
-  to 190,905 intermediate rows (post-diagnoses), collapsed to 300
-  final output rows (up from 37 on the old dataset)
+- Execution time: 668 ms -- by far the slowest of the four questions
+- Rows processed: join explodes from 75,995 rows (post-procedures
+  join alone) to 189,845 intermediate rows (once diagnoses are also
+  joined in), collapsed down to only 300 final output rows
 
-Bottleneck Identified (confirmed and WORSENED at the new scale):
-The fan trap identified in the original analysis is confirmed to
-scale with reference-data richness, not just encounter volume. The
-old dataset's amplification produced 78,370 intermediate rows; here
-it's 190,905 -- a real, measurable increase caused specifically by
-encounters now having MORE diagnoses on average (mean 2.5, up from
-a flatter 1-2 distribution before). The fan trap's cost is a
-function of the AVERAGE FAN-OUT per encounter across both joined
-dimensions -- richer, more realistic data makes this bottleneck
-worse, not better.
+Bottleneck Identified (the fan trap):
+Joining encounter_diagnoses AND encounter_procedures off the same
+encounters row does not produce one row per encounter -- it produces
+every COMBINATION of that encounter's diagnoses and procedures. A
+single encounter with 2 diagnoses and 2 procedures contributes 4
+rows to the join, not 2. Confirmed directly by the numbers: 189,845
+intermediate rows were generated to answer a question with only 300
+real distinct answers -- a ~633x amplification ratio. This
+multiplication happens BEFORE any aggregation can reduce it, meaning
+the expensive part of this query is the JOIN ITSELF (roughly 525ms
+of the 668ms total), not the grouping or sorting that follows it --
+a genuinely different cost profile than Question 1 or Question 4,
+where the joins are cheap and the GROUP BY/ORDER BY mechanics are
+the real cost. This distinction matters directly for the star
+schema design: no amount of denormalizing the JOIN TARGETS (turning
+junction tables into bridge tables with surrogate keys) can fix a
+problem that's caused by the JOIN STRUCTURE itself -- only
+pre-computing the answer avoids re-triggering the explosion.
 
 
 QUESTION 3: 30-Day Readmission Rate

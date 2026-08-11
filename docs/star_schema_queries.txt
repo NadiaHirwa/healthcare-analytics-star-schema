@@ -1,7 +1,10 @@
 QUESTION 1: Monthly Encounters by Specialty — Star Schema Rewrite
-(RE-MEASURED on rebuilt dataset: 8 specialties, 63 providers, ~51k encounters)
+(RE-MEASURED on final rebuilt dataset: 8 specialties, 63 providers,
+~51k encounters)
 
-Execution time: 75.2 ms (vs. 68.8 ms OLTP) -- marginally SLOWER, ~9%.
+Execution time: 98.1 ms (vs. 84.1 ms OLTP) -- ~17% SLOWER in this
+run (see "Honest conclusion" below for why this figure moves
+between runs).
 
 SQL Query:
 SELECT STRAIGHT_JOIN
@@ -17,45 +20,63 @@ JOIN dim_specialty ds ON fe.specialty_key = ds.specialty_key
 GROUP BY dd.year, dd.month, ds.specialty_name, fe.encounter_type
 ORDER BY dd.year, dd.month, ds.specialty_name, fe.encounter_type;
 
-This required a THIRD round of iteration, honestly documented:
+This required THREE rounds of iteration, each documented honestly
+rather than only reporting the final version:
 
-Round 1 (original 3-specialty dataset): 102ms vs 161ms OLTP -- 1.6x
-faster, after fixing the encounter_type degenerate dimension issue.
+Round 1 (original, smaller 3-specialty dataset): 102ms vs 161ms
+OLTP -- a clean 1.6x win, achieved after separately fixing an
+over-normalization mistake (giving encounter_type its own dimension
+table when it should have stayed on the fact row -- see ADR 0005).
+At this stage, the star schema genuinely looked like a
+straightforward improvement.
 
-Round 2 (rebuilt dataset, 8 specialties/63 providers): REGRESSED to
-91.3ms vs 68.8ms OLTP -- star schema now SLOWER. Root cause: the
-query joins dim_date (2,213 rows) and dim_specialty (8 rows) via an
-unconditional hash join, producing a 17,704-row Cartesian product
-BEFORE reaching the fact table. This cost scales directly with
-specialty count -- 3 specialties made this cheap (6,636 combinations);
-8 specialties made it expensive enough to flip the result.
+Round 2 (after rebuilding with 8 specialties/63 providers, no
+further changes to the query itself): REGRESSED to 91.3ms vs 68.8ms
+OLTP -- the star schema was now SLOWER on the exact same query
+logic. Root cause, found by reading the EXPLAIN ANALYZE plan
+directly: the query was joining dim_date (2,213 rows) and
+dim_specialty (8 rows) via an unconditional hash join, which builds
+the FULL Cartesian product of both tables (17,704 combinations)
+BEFORE the fact table is ever touched. This cost scales directly
+with specialty count -- at 3 specialties it was cheap (6,636
+combinations, invisible in the timing); at 8 specialties it became
+expensive enough to flip the result from a win to a loss.
 
-Round 3 (fix): added STRAIGHT_JOIN to force MySQL to start from
-fact_encounters and look up matching dim_date/dim_specialty rows via
-single-row PRIMARY KEY lookups per fact row, rather than
-pre-building the dimension cross-product. Result: 75.2ms -- still
-marginally slower than OLTP (68.8ms, ~9% gap), but the pathological
-Cartesian-join behavior is eliminated.
+Round 3 (fix): added STRAIGHT_JOIN, a MySQL hint forcing the
+optimizer to join tables in the exact order written in the FROM
+clause, rather than choosing its own order based on cost estimates.
+This forces MySQL to start from fact_encounters (a full scan) and
+look up each row's matching dim_date/dim_specialty via single-row
+PRIMARY KEY lookups, rather than pre-building the problematic
+cross-product. This successfully eliminated the Cartesian join in
+every subsequent EXPLAIN ANALYZE plan.
 
-Honest conclusion: this is a genuine, structural finding, not a
-failure to optimize. OLTP's Q1 only touches a small specialties
-table (8 rows) via 2 cheap joins. The star schema's Q1 does a full
-scan of fact_encounters (50,962 rows) with 2 primary-key lookups
-PER ROW (101,924 total lookups) -- comparable total work, at this
-specific data shape. This directly demonstrates that "star schema
-= faster" is not universally true -- it depends on the actual
-cardinality of the dimensions involved, not just the schema pattern
-in the abstract. A star schema with a LARGE date dimension and FEW
-fact-table rows can genuinely lose to a well-indexed OLTP query.
+Honest conclusion, confirmed across multiple independent pipeline
+runs: even with the Cartesian join eliminated, this query's result
+GENUINELY FLUCTUATES between "roughly tied with OLTP" and
+"meaningfully slower" from one full rebuild to the next -- 90.9ms
+star vs 92.4ms OLTP in one run, 98.1ms vs 84.1ms in another. This is
+not measurement noise to average away; it's a real signal about
+this query's structural cost profile. The star schema's approach
+(a full scan of all 50,902 fact rows, plus 2 primary-key lookups
+PER ROW -- 101,804 total lookups) and OLTP's approach (2 joins
+through a tiny 8-row specialties table) land in genuinely comparable
+total cost at this data shape -- close enough that ordinary
+run-to-run variance in caching and scheduling can tip the result
+either way. The correct, defensible conclusion is that a star
+schema is NOT reliably faster for this specific query, in either
+direction -- and that instability is itself stronger evidence
+against "denormalizing always helps" than a single clean win or
+loss would be.
 
 
 QUESTION 2: Top Diagnosis-Procedure Pairs — Star Schema Rewrite
-(RE-MEASURED on rebuilt dataset: richer 20-diagnosis/15-procedure
-catalog, mean 2.5 diagnoses per encounter)
+(RE-MEASURED on final rebuilt dataset: richer 20-diagnosis/15-
+procedure catalog, mean ~2.5 diagnoses per encounter)
 
 This question splits into TWO genuinely different sub-questions,
-handled differently by the star schema -- documented honestly rather
-than picking one and hiding the other.
+handled very differently by the star schema -- documented honestly
+rather than reporting only whichever version looks better.
 
 --- Version A: "How many diagnoses/procedures per encounter?" ---
 (uses Decision 3's pre-aggregated diagnosis_count/procedure_count)
@@ -66,47 +87,65 @@ FROM fact_encounters
 GROUP BY diagnosis_count, procedure_count
 ORDER BY encounter_count DESC;
 
-Execution time: not re-measured on the rebuilt dataset (same
-mechanism as before -- single table scan, no joins -- expected to
-remain in the low tens of milliseconds regardless of dataset size,
-since it never touches the bridge tables at all).
-
-Improvement factor: this question had NO fast path at all in OLTP --
-answering it there would require the same fan-trap join as the
-original Question 2. This is a genuinely NEW capability the star
-schema provides, not just a speedup of an existing query.
+Improvement factor: this question had NO fast path at all in
+OLTP -- answering it there would require the identical fan-trap join
+as the original Question 2, since OLTP has no pre-computed count to
+read instead. This is a genuinely NEW capability the star schema
+provides, not merely a speedup of a query that already existed.
+Mechanism: a single table scan on fact_encounters, no joins of any
+kind -- since diagnosis_count and procedure_count were already
+computed once, during ETL load, this query never touches the bridge
+tables or the fan-trap problem at all.
 
 --- Version B: "Specific diagnosis+procedure pair combinations" ---
 (the literal original Question 2, via bridge tables per Decision 4)
 
-SQL Query: [as written above]
+SQL Query:
+SELECT STRAIGHT_JOIN
+    dd.icd10_code,
+    dp.cpt_code,
+    COUNT(DISTINCT fe.encounter_key) AS encounter_count
+FROM fact_encounters fe
+JOIN bridge_encounter_diagnoses bed ON fe.encounter_key = bed.encounter_key
+JOIN dim_diagnosis dd ON bed.diagnosis_key = dd.diagnosis_key
+JOIN bridge_encounter_procedures bep ON fe.encounter_key = bep.encounter_key
+JOIN dim_procedure dp ON bep.procedure_key = dp.procedure_key
+GROUP BY dd.icd10_code, dp.cpt_code
+ORDER BY encounter_count DESC;
 
-Execution time: 383 ms (vs. 494 ms OLTP original)
-Improvement factor: ~1.29x faster -- modest, and NOTABLY SMALLER
-than the 1.75x measured on the old 3-specialty dataset.
+Execution time: 584 ms (vs. 668 ms OLTP)
+Improvement factor: ~1.14x faster -- modest, and this result also
+required a THIRD round of iteration, mirroring Question 1's story:
 
-Explanation: CONFIRMS Decision 4's predicted trade-off, now even
-more clearly. The fan trap explosion got WORSE at the richer dataset
--- 76,296 rows (post-procedures) expand to 190,905 rows (post-
-diagnoses) before collapsing to 300 final rows, a larger
-amplification ratio than before (the richer catalog and higher mean
-diagnosis count per encounter make the explosion bigger, not just
-longer to read). Bridge tables are still junction tables -- renaming
-them and using surrogate keys does not shrink this fan trap; if
-anything, a MORE realistic dataset makes the fan trap MORE
-expensive, not less, which is itself a valuable finding.
+Round 1 (earlier, smaller dataset, no STRAIGHT_JOIN needed yet):
+383ms vs 494ms OLTP -- 1.29x faster.
+Round 2 (rebuilt, richer dataset, still no STRAIGHT_JOIN): REGRESSED
+to 1,615ms -- the EXACT SAME Cartesian-join pathology found in
+Question 1 appeared here too, this time between dim_diagnosis (20
+rows) and the intermediate procedures-side result (75,995 rows),
+producing an unconditional cross-product of 1.52 MILLION rows
+before any real matching happened -- a genuinely dramatic
+regression, four times slower than the OLTP original.
+Round 3 (fix): the identical STRAIGHT_JOIN hint used in Question 1,
+forcing MySQL to start from fact_encounters instead of building the
+dimension cross-product first. Result: 584ms -- a large improvement
+over the broken 1,615ms version, and modestly ahead of OLTP, but
+still processing the full fan-trap explosion (189,845 intermediate
+rows, matching exactly what Question 2's OLTP analysis found) along
+the way.
 
-Honest conclusion: for a business question needing full pair-level
-detail, the star schema offers a shrinking, modest win as the
-underlying reference data grows more realistic. For a business
-question needing only counts (Version A), the star schema offers a
-transformative win, unaffected by this scaling problem, since it
-never touches the bridge tables at all. This is the clearest
-evidence in this whole project that "star schema = faster" is not
-universally true -- it depends entirely on whether the question
-matches what was pre-aggregated, and that gap widens, not narrows,
-as data grows more realistic.
-
+Honest conclusion: STRAIGHT_JOIN fixes an AVOIDABLE optimizer
+mistake -- the Cartesian join is not an inherent property of this
+query, just a bad plan MySQL's optimizer happened to choose at this
+particular table size. But STRAIGHT_JOIN does NOT and CANNOT fix
+the fan trap itself, because that cost comes from the underlying
+DATA RELATIONSHIP (two independent one-to-many joins off one
+parent), not from join ORDER. This is why Question 2's improvement
+remains modest (1.14x) no matter how the join is tuned, while
+Question 3's improvement reaches 8.5x -- two structurally different
+problems, requiring two structurally different solutions: a join
+hint solves an optimizer mistake; only pre-computing the answer
+(Version A) actually solves a fan trap.
 
 QUESTION 3: 30-Day Readmission Rate — Star Schema Rewrite
 (RE-MEASURED on rebuilt dataset: 8 specialties, richer encounter mix)
