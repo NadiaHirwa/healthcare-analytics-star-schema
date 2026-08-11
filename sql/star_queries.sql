@@ -30,7 +30,7 @@ ORDER BY dd.year, dd.month, ds.specialty_name, fe.encounter_type;
 
 -- Question 2:
 EXPLAIN ANALYZE
-SELECT
+SELECT STRAIGHT_JOIN
     dd.icd10_code,
     dp.cpt_code,
     COUNT(DISTINCT fe.encounter_key) AS encounter_count
