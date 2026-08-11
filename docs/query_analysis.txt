@@ -120,8 +120,8 @@ pre-computing the answer avoids re-triggering the explosion.
 
 
 QUESTION 3: 30-Day Readmission Rate
-(RE-MEASURED on rebuilt dataset. Uses the CORRECTED definition --
-see below)
+(RE-MEASURED on final rebuilt dataset. Uses the CORRECTED
+definition -- see below)
 
 SQL Query:
 SELECT
@@ -141,41 +141,73 @@ WHERE e1.encounter_type = 'Inpatient'
 GROUP BY s.specialty_name
 ORDER BY readmission_rate_pct DESC;
 
+Business need: which specialty has the highest 30-day readmission
+rate -- a genuine hospital quality metric, since high readmission
+rates often signal incomplete treatment or poor discharge planning.
+
 Schema Analysis:
 - Tables joined: encounters (self-joined as e1/e2), providers,
   specialties
 - Number of joins: 3, including a self-join
+- Why a self-join is unavoidable here: the definition requires
+  comparing ONE encounter's discharge date against the SAME
+  patient's OTHER encounters. There's no second table to join
+  against for this comparison -- the same table has to play both the
+  "original discharge" role (e1) and the "possible return visit"
+  role (e2) simultaneously.
+- Why LEFT JOIN, not INNER JOIN, for e2: an INNER JOIN would
+  silently drop every discharge that had NO readmission, breaking
+  the denominator (total_inpatient_discharges) needed to compute a
+  correct rate. LEFT JOIN preserves every discharge, with e2 columns
+  NULL when there was no return visit.
 
 Performance:
 - Execution time: 97.4 ms
-- Rows processed: 6,334 Inpatient discharges, each checked against
-  an average of ~11.4 candidate encounters via the self-join
-  (Index lookup on e2 using patient_id), filtered down to an
-  average of ~0.281 actual readmissions per discharge
+- Rows processed: 6,334 Inpatient discharges (a realistic ~12% of
+  the 50,902 total encounters), each checked against candidate
+  return visits via an INDEX LOOKUP on patient_id, averaging ~11.4
+  candidate encounters examined per discharge before the date-range
+  filter narrows it down to an average of ~0.281 actual readmissions
+  per discharge
 
 Bottleneck Identified:
-The self-join remains the most expensive OPERATION TYPE among the
-four questions in principle, softened by an implicit FK-backed
-index on patient_id (never explicitly created -- MySQL
-automatically indexes foreign key columns). The realistic ~12%
-Inpatient rate (6,334 of 50,902 total encounters) keeps the
-self-join's left side small, reducing total work compared to a less
-realistic case mix.
+Self-joins are inherently one of the most expensive OPERATION TYPES
+in SQL, since the same table must effectively be scanned/indexed
+twice per row being evaluated. Here, that cost is meaningfully
+softened by a genuinely non-obvious fact confirmed directly in the
+EXPLAIN plan: "Index lookup on e2 using patient_id" -- even though
+oltp_schema.sql never explicitly creates an index on patient_id,
+MySQL automatically builds one anyway, because patient_id is
+declared as a FOREIGN KEY (referencing patients.patient_id), and
+foreign keys get an implicit supporting index to make the
+constraint check itself efficient. This implicit index has been
+quietly helping this exact query all along.
 
 CORRECTION (found via parity testing):
 The original readmissions_within_30_days count used
 COUNT(DISTINCT e2.encounter_id) -- counting distinct RETURN VISIT
-EVENTS, not distinct DISCHARGES that had a return visit. A patient
-readmitted twice within 30 days of one discharge was counted twice,
-inflating totals. The corrected definition, shown in the query
-above, matches the star schema's readmission_flag exactly and was
-verified via tests/parity/q3_parity.sql (all 3 assertions passing).
-Found specifically because of rigorous parity testing (adapted from
-a senior engineer's reference pattern), not a cosmetic fix.
+EVENTS, not distinct DISCHARGES that had a return visit. This is a
+subtle but real difference: if one patient was readmitted TWICE
+within 30 days of a single discharge, the old logic counted that as
+2 readmissions, when the business question is really asking about
+1 discharge that led to a readmission. This inflated totals in a way
+that wasn't caught by an earlier, simpler set of parity checks
+(which only compared aggregate SUMs, not exact row-by-row results).
+It WAS caught by a more rigorous three-assertion parity test
+(symmetric difference + row counts + non-vacuity, adapted from a
+senior engineer's reference pattern), which failed with a real
+mismatch even though the row COUNTS matched -- proving the checks
+were catching something a cruder comparison would miss. The
+corrected definition, shown in the query above, counts distinct e1
+(discharges) that had ANY qualifying match, exactly matching the
+star schema's independently-built readmission_flag logic. Verified
+via tests/parity/q3_parity.sql, all 3 assertions passing.
+
+
 
 
 QUESTION 4: Revenue by Specialty & Month
-(RE-MEASURED on rebuilt dataset: claim_status now varies across
+(RE-MEASURED on final rebuilt dataset: claim_status varies across
 Paid/Pending/Denied, ~88% of encounters billed)
 
 SQL Query (CORRECTED -- see below for why):
@@ -190,52 +222,73 @@ LEFT JOIN billing b ON b.encounter_id = e.encounter_id
 GROUP BY encounter_month, s.specialty_name
 ORDER BY encounter_month, total_revenue DESC;
 
+Business need: total allowed revenue by specialty and month -- which
+specialties generate the most billing revenue, and how does that
+trend over time.
+
 Schema Analysis:
 - Tables joined: encounters, providers, specialties, billing
 - Number of joins: 3
 
 Performance:
-- Execution time: 164 ms (previously 118 ms with the buggy INNER
-  JOIN version -- genuinely SLOWER after the fix, since LEFT JOIN
-  must check every encounter for a possible billing match, rather
-  than skipping unbilled encounters entirely the way INNER JOIN did)
-- Rows processed: all 50,902 encounters checked against billing
-  (versus ~44,750 with the old INNER JOIN, which never examined the
-  ~12% of encounters with no billing row at all), collapsed to 579
-  final grouped rows
+- Execution time: 164 ms
+- Rows processed: all 50,902 encounters checked against billing via
+  LEFT JOIN (versus only ~44,750 under the original, buggy INNER
+  JOIN version, which never even examined the ~12% of encounters
+  with no billing row), collapsed to 579 final grouped rows
 
-Bottleneck Identified (confirmed unchanged at the new scale):
-1. DATE_FORMAT() in GROUP BY still prevents idx_encounter_date usage.
-2. "Aggregate using temporary table" confirmed again, caused by
-   ORDER BY total_revenue DESC not matching the GROUP BY columns --
-   now reproduced across every dataset iteration, confirming it is
-   genuinely schema-independent.
-3. NEW: MySQL's optimizer badly overestimates the LEFT JOIN's cost
-   (predicting over 1 billion candidate rows in EXPLAIN ANALYZE's
-   cost estimate, versus the real 50,902) -- because it can't
-   precisely predict how a 1-to-0-or-1 LEFT JOIN will behave. The
-   query still executes correctly and efficiently in practice; this
-   is a known limitation of cost-based estimation with LEFT JOIN,
-   not a real performance problem.
+Bottleneck Identified:
+1. DATE_FORMAT(e.encounter_date, '%Y-%m') in GROUP BY prevents
+   idx_encounter_date usage -- the identical mechanism as Question 1,
+   now confirmed present in a THIRD separate query across this
+   analysis, reinforcing that this is a genuinely recurring pattern
+   worth fixing structurally (as the star schema does), not
+   patching per-query.
+2. "Aggregate using temporary table" appears in the plan, caused by
+   ORDER BY total_revenue DESC not matching the GROUP BY columns
+   (encounter_month, specialty_name). MySQL cannot stream results
+   directly into sorted order when the sort key is a COMPUTED
+   aggregate that doesn't match the grouping columns -- it must
+   first fully materialize every grouped row into a temporary
+   structure, THEN sort that structure separately. This has now been
+   confirmed present across every dataset iteration in this project,
+   proving it is a consequence of the ORDER BY clause's structure,
+   not of dataset size or schema design.
+3. NEW, worth noting as a genuine curiosity rather than a real
+   problem: MySQL's optimizer estimates this LEFT JOIN's cost at
+   over 1 BILLION candidate rows (a wildly pessimistic guess),
+   versus the real 50,902 -- because the optimizer cannot precisely
+   predict how a 1-to-0-or-1 relationship (each encounter has at
+   most one billing row) will behave under a LEFT JOIN. The query
+   still executes efficiently in practice; this is a known quirk of
+   cost-based estimation with LEFT JOIN, not an actual performance
+   issue.
 
 CORRECTION (found via parity testing during a full clean-slate
 rerun): the original query used INNER JOIN billing, which silently
-omitted any (month, specialty) combination where every encounter
-happened to be unbilled -- confirmed to occur for Pediatrics in
-January 2025, where the star schema correctly reported $0 revenue
-but OLTP reported no row at all. Fixed by starting from encounters
-and using LEFT JOIN billing with COALESCE(SUM(...), 0), matching
-the star schema's behavior of surfacing zero-revenue groups rather
-than silently hiding them. This is a genuine reporting-definition
-decision, not just a bug: a specialty-month with zero billed
-revenue is itself meaningful information (e.g., a billing backlog),
-which INNER JOIN was hiding. Verified via
-tests/parity/q4_parity.sql (12/12 assertions passing).
+OMITTED any (month, specialty) combination where every single
+encounter happened to be unbilled. This was confirmed to actually
+occur: Pediatrics in January 2025 had encounters, but every one of
+them was unbilled -- the star schema correctly reported this as
+$0.00 revenue for that group, while the OLTP query produced NO ROW
+AT ALL for it, since INNER JOIN has nothing to match against when
+every possible billing row is missing. Fixed by starting the query
+from encounters (guaranteeing every encounter is considered) and
+using LEFT JOIN billing with COALESCE(SUM(...), 0) to correctly
+represent "zero revenue" rather than "this group doesn't exist."
+This is a genuine reporting-definition decision, not merely a bug
+fix: a specialty-month with zero billed revenue is itself meaningful
+information a hospital finance team would want to see (e.g., it
+could signal a billing backlog), which the original INNER JOIN was
+silently hiding rather than surfacing. Verified via
+tests/parity/q4_parity.sql, all 3 assertions now passing (582 vs 582
+row counts, previously 581 vs 582 before the fix).
 
-Open business question (unchanged from before): this dataset's
-billing includes realistic claim_status variety (Paid/Pending/
-Denied). SUM(allowed_amount) currently includes ALL claims
-regardless of status, meaning "total revenue" technically includes
-Pending and Denied claims alongside Paid ones. Raised in
-reflection.md as an unresolved business-logic question, not decided
-either way.
+Open business question (unresolved, flagged rather than decided):
+this dataset's billing includes realistic claim_status variety
+(Paid/Pending/Denied). SUM(allowed_amount) currently includes ALL
+claims regardless of status, meaning "total revenue" technically
+includes Pending and Denied amounts alongside Paid ones. Whether
+Pending/Denied claims should count toward "revenue" at all is a
+genuine business definition question this project surfaces but does
+not resolve -- see reflection.md.

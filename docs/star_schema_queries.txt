@@ -148,7 +148,7 @@ hint solves an optimizer mistake; only pre-computing the answer
 (Version A) actually solves a fan trap.
 
 QUESTION 3: 30-Day Readmission Rate — Star Schema Rewrite
-(RE-MEASURED on rebuilt dataset: 8 specialties, richer encounter mix)
+(RE-MEASURED on final rebuilt dataset)
 
 SQL Query:
 SELECT
@@ -162,37 +162,42 @@ WHERE fe.encounter_type = 'Inpatient'
 GROUP BY ds.specialty_name
 ORDER BY readmission_rate_pct DESC;
 
-Execution time: 10.3 ms (vs. 67.9 ms OLTP original)
-Improvement factor: ~6.6x faster -- the largest speedup of all 4
-questions, and even better than the ~5.3x measured on the old
-3-specialty dataset.
+Execution time: 11.4 ms (vs. 97.4 ms OLTP)
+Improvement factor: ~8.5x faster -- the largest speedup of all four
+questions, and this is the ONE result that has consistently IMPROVED
+across every dataset rebuild in this project, never regressed.
 
-Explanation: this is PRECOMPUTATION, not a better join -- worth
-explicitly separating from Question 1's gain, which came from
-removing a join (fewer hops through fewer tables). Here, the entire
-self-join (encounters compared against themselves, per patient,
-within a 30-day window) was computed ONCE during ETL load and
-compressed into a single boolean column, readmission_flag. The star
-schema query never touches the self-join logic at all -- it's a
-plain filter (via idx_encounter_type) + aggregation over a
-pre-computed value.
+Explanation, and why this differs fundamentally from Question 1's
+gain: Question 1's improvement (when it occurs at all) comes from
+REMOVING A JOIN -- fewer tables to touch per query. This result comes
+from PRECOMPUTATION -- an entirely different lever. The full
+self-join logic (comparing every Inpatient discharge against that
+same patient's other encounters, checking a 30-day window) was
+executed ONCE, during ETL load, and its result compressed into a
+single boolean column, readmission_flag, stored directly on the
+fact row. The star schema query above never touches the self-join
+logic at all -- it is a plain filter (WHERE fe.encounter_type =
+'Inpatient', itself fast thanks to the encounter_type degenerate-
+dimension fix from Question 1) plus a straightforward SUM/COUNT
+aggregation over an already-computed value.
 
-Notably, this is the ONE query whose relative advantage GREW at the
-richer dataset, rather than shrinking (unlike Q1's regression and
-Q2's shrinking margin). This makes sense: precomputation-based gains
-scale with how expensive the precomputed operation would have been
-live -- and the OLTP self-join genuinely got more expensive with
-more encounters/patients, while the star schema's cost (reading one
-pre-computed column) barely changes with scale.
-
-This result also benefits from the encounter_type degenerate
-dimension fix (Question 1's correction) -- WHERE fe.encounter_type =
-'Inpatient' filters directly on the fact table via idx_encounter_type,
-no dimension join required for that condition either.
+Why this is the one result that reliably IMPROVES rather than
+fluctuates: precomputation-based gains scale with how expensive the
+underlying operation would have been if computed live. As the
+dataset grew richer and more realistic across rebuilds, the OLTP
+self-join genuinely got MORE expensive (more patients, more
+candidate encounters per discharge to examine) -- while the star
+schema's cost (reading one pre-computed column per row) barely
+changes at all, regardless of how complex the underlying logic it
+replaced actually is. This is a structurally different, more robust
+kind of performance win than a join-removal gain like Question 1's,
+which depends on the relative SIZES of whatever tables remain in the
+query -- something that can shift unpredictably as reference data
+changes, exactly as Question 1 demonstrated.
 
 
 QUESTION 4: Revenue by Specialty & Month — Star Schema Rewrite
-(RE-MEASURED on rebuilt dataset)
+(RE-MEASURED on final rebuilt dataset)
 
 SQL Query:
 SELECT STRAIGHT_JOIN
@@ -206,24 +211,41 @@ JOIN dim_specialty ds ON fe.specialty_key = ds.specialty_key
 GROUP BY dd.year, dd.month, ds.specialty_name
 ORDER BY dd.year, dd.month, total_revenue DESC;
 
-Execution time: 54.2 ms (vs. 118 ms OLTP) -- 2.18x faster.
+Execution time: 61.5 ms (vs. 164 ms OLTP, AFTER the OLTP LEFT JOIN
+correction described in query_analysis.txt)
+Improvement factor: ~2.67x faster -- genuinely improved from an
+earlier reported 2.18x, specifically BECAUSE the OLTP comparison
+became fairer (accounting for the full LEFT JOIN cost of checking
+every encounter for billing, not just the ones INNER JOIN happened
+to find).
 
-Same STRAIGHT_JOIN fix applied as Question 1 (identical dim_date/
-dim_specialty join pattern), with a better outcome here: eliminating
-the billing table join (via pre-computed total_allowed) is a large
-enough win on its own that Q4 beats OLTP comfortably even with the
-same per-row dimension lookup pattern Q1 has.
+Explanation: this is a JOIN-REMOVAL gain, like Question 1, not a
+precomputation gain like Question 3 -- but unlike Question 1, it
+succeeds decisively. The single biggest cost in the OLTP version is
+the join out to the billing table itself (checking all 50,902
+encounters); the star schema eliminates that join entirely, since
+total_allowed was already summed once, during ETL load, directly
+onto the fact row. This win is large enough to comfortably absorb
+the SAME STRAIGHT_JOIN dimension-lookup pattern Question 1 uses
+(full fact table scan plus 2 primary-key lookups per row) --
+proving that join-removal gains CAN be decisive, specifically when
+the removed join was itself expensive (a genuine table scan/lookup
+against billing), unlike Question 1's removed joins, which were
+already cheap in OLTP to begin with.
+
+Same STRAIGHT_JOIN fix applied proactively here, reusing Question
+1's finding directly: without it, this query would suffer the exact
+same Cartesian dim_date x dim_specialty cross-join problem, since it
+shares the identical join pattern. Applying the fix here BEFORE
+measuring (rather than discovering the regression independently a
+second time) is a direct, deliberate reuse of a lesson already
+learned, not a coincidence.
 
 CONFIRMED PREDICTION: the "Aggregate using temporary table" pattern
-identified in the OLTP version reappears here too, caused by the same
-structural issue -- ORDER BY total_revenue DESC does not match the
-GROUP BY columns. This confirms that pattern is a schema-independent
-consequence of this specific ORDER BY choice, not something tied to
-either OLTP or star schema design.
-
-Without the STRAIGHT_JOIN fix, this query would have suffered the
-SAME Cartesian dim_date x dim_specialty join problem identified in
-Question 1 (17,704 combinations at this dataset's specialty count,
-up from 6,636 on the old dataset) -- applying the fix here
-proactively, rather than discovering the regression independently,
-was a direct, deliberate reuse of Question 1's finding.
+identified in the OLTP version's EXPLAIN plan reappears here too,
+caused by the identical structural issue -- ORDER BY total_revenue
+DESC does not match the GROUP BY columns. This pattern has now been
+confirmed present in BOTH schemas, across every dataset iteration in
+this project, definitively proving it is a consequence of this
+specific ORDER BY clause's structure, entirely independent of
+whether the underlying schema is normalized or denormalized.
