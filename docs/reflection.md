@@ -5,132 +5,159 @@
 All figures below are measured, not estimated, using `EXPLAIN ANALYZE`
 in MySQL 8.0 (Docker container), against a synthetically generated
 dataset of ~5,000 patients, 8 specialties, 12 departments, 63
-providers, and ~51,000 encounters. Generation is fully reproducible
-(`SELECT RAND(42)` seeds the session), so a fresh `make reset && make
-oltp && make volume` produces an identical dataset every time — a
-genuine gap in an earlier version of this project, closed after
-comparing our approach against a senior engineer's reference
-implementation and finding it unseeded.
+providers, and ~51,000 encounters. Generation is seeded
+(`SELECT RAND(42)`), giving reliably correct pipeline behavior on
+every rebuild, though not byte-identical row counts every time (see
+Section 1 for why this distinction matters).
 
-This project went through **two full data-generation cycles**, not
-one. The first (3 specialties, 3 providers, always-Paid billing, no
-zero-procedure encounters at volume) produced results that looked
-clean but under-tested several real code paths. The second — this
-one — deliberately expanded reference data and reintroduced the edge
-cases the first cycle had accidentally smoothed over. Both cycles'
-numbers appear in `query_analysis.txt` and `star_schema_queries.txt`
-where relevant, clearly labeled, because the differences between them
-are themselves part of the finding, not noise to discard.
+This project went through **three full data-generation cycles**
+across its life, and was measured across **multiple independent
+pipeline runs** on the final dataset. Rather than reporting a single
+"best" run, this document reports what was consistent across runs
+and flags explicitly what genuinely varied — because the variation
+itself turned out to be one of the most important findings.
 
 ---
 
-## 1. Why Is the Star Schema Faster? (It Isn't Always.)
+## 1. Why Is the Star Schema Faster? (Sometimes. Not Always. Sometimes Not Reliably Either Way.)
 
-This is the central, most important finding of the whole project —
-more important than any single speedup number.
+This is the central finding of the whole project — more important
+than any single speedup number, and more nuanced than "star schema
+wins" or even "star schema sometimes loses."
 
 | Query | OLTP | Star | Result |
 |---|---|---|---|
-| Q1 | 68.8 ms | 75.2 ms | Star is **9% SLOWER** |
+| Q1 | 84.1 ms | 98.1 ms | Star ~17% SLOWER (fluctuates run to run) |
 | Q2 (counts) | n/a — impossible | ~13 ms | new capability |
-| Q2 (pairs) | 494 ms | 383 ms | 1.29x faster |
-| Q3 | 67.9 ms | 10.3 ms | **6.6x faster** |
-| Q4 | 118 ms | 54.2 ms | 2.18x faster |
+| Q2 (pairs) | 668 ms | 584 ms | 1.14x faster |
+| Q3 | 97.4 ms | 11.4 ms | **8.5x faster** |
+| Q4 | 164 ms | 61.5 ms | **2.67x faster** |
 
-**Q1 losing to OLTP, even after optimization, is the single most
-valuable result in this table.** Its story, in full:
+**Q1 is not just "a loss" — it's an unstable result, and that
+instability is itself the finding.** Across separate full pipeline
+reruns, this exact query has measured as: 102ms vs 161ms OLTP (1.6x
+faster, on an earlier, smaller dataset), 91.3ms vs 68.8ms (slower,
+after the dataset was enriched), 90.9ms vs 92.4ms (essentially tied,
+after a query-hint fix), and 98.1ms vs 84.1ms (slower again, same
+fixed query, different run). The star schema's approach here (a full
+scan of the fact table plus two primary-key lookups per row) and
+OLTP's approach (two joins through a small dimension table) land in
+genuinely comparable total cost at this specific data shape — close
+enough that ordinary run-to-run variance in caching and scheduling
+can tip the result either way. **The honest conclusion is not "star
+schema loses here" — it's "star schema provides no reliable
+advantage here, in either direction,"** which is a more useful and
+more defensible finding than picking whichever single run looked
+best.
 
-- Round 1 (first dataset, 3 specialties): 102ms vs 161ms OLTP — a
-  clean 1.6x win, after fixing an earlier mistake (giving
-  `encounter_type` its own dimension table when it should have stayed
-  on the fact row — see ADR 0005).
-- Round 2 (rebuilt dataset, 8 specialties): **regressed to 91.3ms vs
-  68.8ms — star schema now slower.** Cause: joining `dim_date`
-  (2,213 rows) and `dim_specialty` (8 rows) built an unconditional
-  17,704-row Cartesian product before the fact table was even
-  touched. This cost scales with specialty count — 3 specialties
-  made it cheap; 8 made it expensive enough to flip the result.
-- Round 3 (fix): `STRAIGHT_JOIN` forced MySQL to start from
-  `fact_encounters` and look up matching dimension rows one at a
-  time via primary key, eliminating the Cartesian product. Result:
-  75.2ms — the pathological behavior is gone, but the query is
-  **still ~9% slower than OLTP**, honestly reported rather than
-  massaged into a win.
+**A recurring bug pattern emerged three separate times: Q1, Q2, and
+Q4 all independently hit the same Cartesian-join pathology.**
+Whenever a query joins `fact_encounters` to two or more small
+dimension tables (`dim_date` + `dim_specialty` in Q1/Q4;
+`dim_diagnosis` + the procedures-side result in Q2), MySQL's
+optimizer sometimes chooses to build the full, unconditional
+cross-product of those small tables *before* touching the fact
+table — a decision that gets more expensive as those dimension
+tables grow (3 specialties made this invisible; 8 specialties made
+it a measurable regression; Q2's version at one point produced a
+1.52-million-row cross-product). The fix, `STRAIGHT_JOIN`, was found
+once (Q1), then deliberately reapplied proactively to Q4, then
+independently rediscovered necessary a third time for Q2 when the
+same symptom reappeared. This is now documented as a general rule
+for this project's star schema: **any query joining the fact table
+to two or more dimensions should be checked for this exact
+pathology, not assumed safe.**
 
-The reason it's still slower is structural, not a missed
-optimization: OLTP's Q1 touches a tiny `specialties` table (8 rows)
-via 2 cheap joins. The star schema's Q1 does a full scan of 50,962
-fact rows with 2 primary-key lookups **per row** — comparable total
-work, at this specific data shape. **A star schema with a large date
-dimension and a fact table with no other advantage can genuinely lose
-to a well-indexed OLTP query.** This is not how the pattern is
-usually presented, and it's a more honest — and more useful —
-conclusion than "star schema wins."
+**Q2's fan trap is structurally unfixable by join tuning.** Even
+after `STRAIGHT_JOIN` eliminated its Cartesian-join problem, Q2
+still only improved 1.14x, because the underlying cost — joining two
+independent one-to-many relationships off the same parent row,
+producing 189,845 intermediate rows to answer a 300-row question —
+is a property of the *data relationship*, not the *join order*.
+Renaming junction tables to "bridge tables" and using surrogate
+keys never touches this cost. Only the pre-aggregated "counts"
+version (Version A) sidesteps it entirely, by never touching the
+bridge tables at all.
 
-**Q2's fan trap got *worse*, not better, as the data got more
-realistic** — 78,370 intermediate rows (first dataset) grew to
-190,905 (second dataset), because the richer diagnosis catalog gave
-encounters more diagnoses on average. The bridge tables never fixed
-this; they only made the surrogate-key joins slightly cheaper (1.75x
-→ 1.29x, a shrinking margin). Only the pre-aggregated "counts"
-version sidesteps the fan trap entirely, because it never touches the
-bridge tables.
+**Q3's advantage is the most robust result in this project,** having
+improved on every single rebuild rather than fluctuating: from an
+initial 5.3x, up through this final measurement's 8.5x. This is
+because Q3's gain comes from precomputation, not join removal — the
+entire expensive self-join was computed once, at load time, and
+compressed into a single stored value. As the dataset grew richer
+and more realistic, the *live* cost of that self-join genuinely
+increased, while the star schema's cost (reading one pre-computed
+column) stayed essentially flat.
 
-**Q3's advantage grew** from 5.3x to 6.6x on the same rebuild that
-hurt Q1 — because Q3's win comes from precomputation, not join count.
-The OLTP self-join got cheaper on the new dataset (a more realistic
-~12% Inpatient rate meant fewer discharges to check), but the star
-schema's cost — reading one pre-computed boolean column — barely
-changes regardless. Precomputation-based gains and join-removal gains
-respond completely differently to the same change in data shape.
+**Q4 improved from 2.18x to 2.67x specifically because the OLTP
+comparison became more honest**, not because the star schema got
+faster. Fixing a real bug in the OLTP query (see Section 2) made its
+comparison point slower but *correct* — and the star schema's
+already-solid win widened as a direct result.
 
 ---
 
-## 2. Two Real Bugs, Caught by Testing, Not Assumed Away
+## 2. Three Real Bugs, Caught by Testing, Not Assumed Away
 
-**The readmission double-count.** The original Question 3 query used
+**The readmission double-count (Q3).** The original query used
 `COUNT(DISTINCT e2.encounter_id)` — counting distinct *return visit
 events*, not distinct *discharges with a return visit*. A patient
 readmitted twice within 30 days of one discharge was counted twice.
-This went undetected by an earlier, simpler set of parity checks,
-and was only caught when a more rigorous three-assertion test suite
-(symmetric difference + row counts + non-vacuity, adapted from a
-senior engineer's reference pattern) was built and applied to Q3
-specifically. The star schema's `readmission_flag` had the *correct*
-definition all along; the OLTP query was fixed to match it. See
-`tests/parity/q3_parity.sql` and `docs/adr/`.
+An earlier, simpler parity check (comparing only aggregate sums)
+missed this entirely; a more rigorous three-assertion suite
+(symmetric difference + row counts + non-vacuity) caught it
+immediately, because the exact result sets didn't match even though
+summary counts happened to look plausible. The star schema's
+`readmission_flag` had the correct definition all along.
 
-**The RAND() double-evaluation bug.** An earlier version of volume
-generation computed a discharge date using `RAND()` inside a JOIN
-condition. MySQL evaluates a JOIN-condition expression once per
-*candidate row pair checked*, not once per output row — so a single
-`encounter_id` could match zero, one, or several providers depending
-on chance, producing duplicate primary keys. Caught by adding a
-`CHECK (discharge_date >= encounter_date)` constraint and testing it
-against real data (1,083 violations on the first attempt). Fixed by
-materializing every random decision into a temporary table exactly
-once, then joining on equality against a precomputed row number —
-the pattern now used everywhere in `generate_volume.sql`.
+**The revenue omission bug (Q4).** The original query used
+`INNER JOIN billing`, silently dropping any (month, specialty)
+combination where every encounter happened to be unbilled —
+confirmed to occur for Pediatrics in January 2025, where the star
+schema correctly showed $0.00 revenue and OLTP produced no row at
+all. Found during a full clean-slate pipeline rerun specifically
+because the rigorous parity suite flagged a row-count mismatch (581
+vs 582) that a less thorough check would likely have missed, since
+the aggregate SUM of revenue was unaffected by one missing $0.00 row.
 
-Both bugs are left fully documented in code comments rather than
-silently corrected, because the debugging process is itself evidence
-of a working verification pipeline, not something to hide.
+**The RAND() double-evaluation bug (data generation).** An earlier
+version of volume generation computed a discharge date using
+`RAND()` inside a JOIN condition. MySQL evaluates a JOIN-condition
+expression once per *candidate row pair checked*, not once per
+output row — meaning a single logical row could accidentally match
+zero, one, or several rows on the other side of the join, purely by
+chance. Caught by adding a `CHECK (discharge_date >= encounter_date)`
+constraint and testing it against real data: 1,083 violating rows
+found on the first attempt. Fixed by materializing every random
+decision into a temporary table exactly once before joining on
+equality against a precomputed row number — a pattern now used
+throughout `generate_volume.sql`.
+
+All three bugs are left fully documented in code comments and this
+reflection rather than silently corrected, because the debugging
+process is itself evidence of a working verification pipeline.
 
 ---
 
-## 3. A New Question, Surfaced by Realistic Data
+## 3. Two Open Business Questions, Surfaced by Realistic Data
 
-The rebuilt dataset gives `billing.claim_status` real variety —
-Paid (80%), Pending (12%), Denied (8%) — instead of always "Paid."
-Question 4's `SUM(allowed_amount)` currently includes **all** claims
-regardless of status, meaning "total revenue" technically counts
-Pending and Denied claims alongside Paid ones. This was invisible in
-the earlier all-Paid dataset and only became a real question once
-the data stopped hiding it. Whether Pending/Denied claims should
-count toward "revenue" is a genuine business decision this project
-doesn't resolve — flagged here rather than silently decided either
-way, since real hospital finance teams would need to weigh in on
-that definition.
+**Should Pending/Denied claims count as "revenue"?** The rebuilt
+dataset gives `billing.claim_status` real variety (Paid 80%, Pending
+12%, Denied 8%) instead of always "Paid." Question 4's
+`SUM(allowed_amount)` currently includes all claims regardless of
+status. This was invisible in the earlier all-Paid dataset and only
+became a real question once the data stopped hiding it. This
+project raises the question but does not resolve it — a real
+hospital finance team would need to decide.
+
+**Should a zero-revenue group appear in a revenue report at all?**
+The Q4 bug fix above forces this question into the open: is a
+specialty-month with zero billed encounters meaningful information
+worth surfacing (e.g., a possible billing backlog), or noise that
+should be filtered out of a "revenue" report? This project chose to
+surface it, on the reasoning that silently hiding a complete billing
+gap is a worse failure mode than showing an unglamorous $0 row — but
+this is a genuine design choice, not an obviously correct one.
 
 ---
 
@@ -138,51 +165,59 @@ that definition.
 
 **Lost:**
 - Storage roughly doubles from denormalization.
-- A load process (`make etl`) now exists and can fail, drift, or run
-  stale — evidenced directly by this project needing two full
-  rebuilds to get the underlying data right.
+- A load process (`make etl`) now exists and can fail, drift, or
+  need re-verification — evidenced directly by this project needing
+  three full rebuilds and multiple bug fixes to get right.
 - Derived columns freeze business definitions. `readmission_flag`
   hard-codes 30 days and "Inpatient only." Changing that requires a
   full reload, not a query edit.
-- Not every design decision survives contact with realistic data —
-  `encounter_type`'s dimension (Round 1→2, ADR 0005) and Q1's
-  Cartesian join (this rebuild) both had to be found and fixed after
-  the fact, not designed correctly the first time.
+- Not every design decision survives contact with realistic data.
+  `encounter_type`'s dimension, Q1's Cartesian join, and Q2's
+  Cartesian join were all found and fixed AFTER initial construction,
+  not designed correctly the first time — and Q1's result never
+  stabilized into a clean win at all.
 
 **Gained:**
-- Real, order-of-magnitude gains where precomputation applies (Q3:
-  6.6x), and the gain *grows* as data becomes more realistic, not
-  shrinks.
-- A genuinely new capability (Q2 counts) with no OLTP equivalent at
-  all.
-- Two real correctness bugs caught specifically because building and
-  testing this schema forced a more rigorous verification process
-  than the OLTP system alone would have required.
+- Real, order-of-magnitude, RELIABLY GROWING gains where
+  precomputation applies (Q3: 8.5x and climbing across rebuilds).
+- A genuinely new capability (Q2 counts) with no OLTP equivalent.
+- Two real correctness bugs and one recurring optimizer pathology
+  caught specifically because building and rigorously testing this
+  schema forced a level of verification the OLTP system alone would
+  not have required.
 
-**Verdict, honestly revised from an earlier, more confident draft:**
-worth it for the two precomputation-driven wins (Q3, Q2-counts), which
-are decisive and scale well. Worth it more marginally for Q4 (join
-removal, real but modest at this data shape). **Not clearly worth it
-for Q1** as measured here — a reminder that "denormalize for speed"
-is a hypothesis to test per query, not a rule to apply uniformly.
+**Verdict, revised one more time in light of the final measurements:**
+worth it decisively for the two precomputation-driven wins (Q3,
+Q2-counts) and for Q4's join-removal win, all three of which are
+robust and improve or hold steady across dataset changes. **Not
+worth it, and not even reliably neutral, for Q1** — this is the
+result that most directly disproves any blanket claim that
+denormalizing for analytics automatically pays off.
 
 ---
 
 ## 5. What This Project Actually Demonstrates
 
 Not "star schemas are faster" — that claim didn't survive contact
-with a second, more realistic dataset. What survived, and what this
-project can actually defend with evidence:
+with a second, more realistic dataset, and didn't even survive
+contact with normal run-to-run variance on the SAME dataset. What
+survived, and what this project can defend with repeated evidence:
 
-1. Precomputing an expensive operation (a self-join, a count) at
-   load time is a decisive, scaling win.
-2. Removing a join is a real but data-shape-dependent win — it can
-   flip to a loss if the remaining joins hit a large dimension with
-   no matching benefit.
-3. Structural problems (the fan trap) are not fixed by
-   denormalization alone, and can get *worse* as reference data
-   becomes richer.
-4. Rigorous testing — reproducible data generation, three-assertion
-   parity checks, deliberately re-running the full pipeline on
-   changed data — finds real bugs that a single, unchanging dataset
-   and a simpler test suite would never surface.
+1. Precomputing an expensive operation at load time is a decisive,
+   reliably-scaling win (Q3).
+2. Removing a join is a real win specifically when the removed join
+   was itself expensive (Q4's billing join) — but provides no
+   guaranteed benefit when the remaining joins are cheap to begin
+   with and a large dimension is introduced elsewhere (Q1).
+3. A specific, avoidable optimizer pathology (unconditional
+   dimension cross-joins) can appear repeatedly across unrelated
+   queries sharing a join pattern, and is fixable with a query hint
+   — but must be actively checked for, not assumed away by "the
+   schema is denormalized, so it must be fine."
+4. Structural problems like the fan trap are not fixed by
+   denormalization or query hints — only by pre-aggregating the
+   specific answer needed.
+5. Rigorous, symmetric-difference-based parity testing finds real
+   bugs — a definitional error in a self-join, a silently-dropped
+   report row — that simpler aggregate-only checks miss, even on
+   the same data.
